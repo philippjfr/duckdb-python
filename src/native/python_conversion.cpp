@@ -14,6 +14,8 @@
 
 #include "duckdb/common/limits.hpp"
 
+#include <atomic>
+
 namespace duckdb {
 
 // Proxy to LogicalType::ForceMaxLogicalType that switches based on the presence of a client context.
@@ -89,16 +91,30 @@ static bool ModuleIsImported(PythonImportCacheItem &module, PyObject *name) {
 	return entry && entry != Py_None;
 }
 
+//! The interned str of text, made on first use. Not a static initialised by the call, since a thread waiting on a
+//! static's guard stays attached, which without the GIL holds up a stop of the world the first thread may wait for.
+//! Threads that race make the same interned str, so the one that stores last replaces it with itself.
+static PyObject *Interned(std::atomic<PyObject *> &slot, const char *text) {
+	auto name = slot.load(std::memory_order_acquire);
+	if (!name) {
+		name = PyUnicode_InternFromString(text);
+		slot.store(name, std::memory_order_release);
+	}
+	return name;
+}
+
 bool PandasIsImported(PythonImportCache &import_cache) {
 	// Interned once: building the key on every call, or asking the import cache about a module it has not loaded,
 	// costs an allocation for every converted value
-	static PyObject *const name = PyUnicode_InternFromString("pandas");
+	static std::atomic<PyObject *> slot {nullptr};
+	auto name = Interned(slot, "pandas");
 	return ModuleIsImported(import_cache.pandas, name);
 }
 
 //! A numpy scalar cannot exist before numpy is imported
 static bool NumpyIsImported(PythonImportCache &import_cache) {
-	static PyObject *const name = PyUnicode_InternFromString("numpy");
+	static std::atomic<PyObject *> slot {nullptr};
+	auto name = Interned(slot, "numpy");
 	return ModuleIsImported(import_cache.numpy, name);
 }
 
@@ -367,7 +383,8 @@ bool IsShape(const LogicalType &type) {
 
 int64_t NanosecondOf(nb::handle cell) {
 	// Interned once, since every cell of a timestamp column asks
-	static PyObject *const name = PyUnicode_InternFromString("nanosecond");
+	static std::atomic<PyObject *> slot {nullptr};
+	auto name = Interned(slot, "nanosecond");
 	if (!name) {
 		PyErr_Clear();
 		return -1;

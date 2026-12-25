@@ -49,10 +49,19 @@ namespace duckdb {
 // All process-global module state lives in one struct, reached only through GetModuleState().
 // This is the single seam to retarget for PEP 489 multi-phase init (per-module state via
 // PyModule_GetState); call sites never touch the storage directly.
+//!
+//! Without the GIL, lock guards the lazily created members below; default_connection and instance_cache lock
+//! themselves. Nothing that can run Python code runs under lock: objects are created before it is taken, the
+//! first one published wins, and what a call replaces or loses is dropped after it is released. With the GIL
+//! lock is a no-op and the GIL serialises these members as before. environment and formatted_python_version are
+//! written once, while the module initializes.
 struct DuckDBPyModuleState {
 	DefaultConnectionHolder default_connection;
 	DBInstanceCache instance_cache;
+	nb::ft_mutex lock;
 	std::shared_ptr<PythonImportCache> import_cache;
+	//! import_cache's pointer, read without the lock on every call
+	std::atomic<PythonImportCache *> import_cache_ptr {nullptr};
 	//! The single-use Arrow readers that have handed out their stream, by identity and held weakly
 	unique_ptr<PyObjectHolder> consumed_arrow_readers;
 	//! The DuckDB type id of each of numpy's own scalar classes converted so far; only Cleanup clears it
@@ -1855,63 +1864,88 @@ void DuckDBPyConnection::SetDefaultConnection(std::shared_ptr<DuckDBPyConnection
 }
 
 PythonImportCache *DuckDBPyConnection::ImportCache() {
-	auto &import_cache = GetModuleState().import_cache;
-	if (!import_cache) {
-		import_cache = std::make_shared<PythonImportCache>();
+	auto &state = GetModuleState();
+	auto cache = state.import_cache_ptr.load(std::memory_order_acquire);
+	if (cache) {
+		return cache;
 	}
-	return import_cache.get();
+	// The constructor runs no Python code
+	nb::ft_lock_guard guard(state.lock);
+	if (!state.import_cache) {
+		state.import_cache = std::make_shared<PythonImportCache>();
+		state.import_cache_ptr.store(state.import_cache.get(), std::memory_order_release);
+	}
+	return state.import_cache.get();
+}
+
+//! The object a lazily created module state member holds, created with make when there is none yet. make can run
+//! Python code, so it runs without the lock, and a thread that loses the race drops its object afterwards.
+template <class MAKE>
+static nb::object GetOrCreateHeld(unique_ptr<PyObjectHolder> DuckDBPyModuleState::*member, MAKE &&make) {
+	auto &state = GetModuleState();
+	{
+		nb::ft_lock_guard guard(state.lock);
+		if (auto &held = state.*member) {
+			return held->obj;
+		}
+	}
+	auto created = make_uniq<PyObjectHolder>(make());
+	nb::ft_lock_guard guard(state.lock);
+	auto &held = state.*member;
+	if (!held) {
+		held = std::move(created);
+	}
+	return held->obj;
 }
 
 nb::object DuckDBPyConnection::ConsumedArrowReaders() {
-	auto &readers = GetModuleState().consumed_arrow_readers;
-	if (!readers) {
-		nb::dict record;
-		// Creating the record can run Python, so another thread may have published one in the meantime.
-		if (!readers) {
-			readers = make_uniq<PyObjectHolder>(std::move(record));
-		}
-	}
-	return readers->obj;
+	return GetOrCreateHeld(&DuckDBPyModuleState::consumed_arrow_readers, [] { return nb::dict(); });
 }
 
 nb::object DuckDBPyConnection::NumpyScalarTypes() {
-	auto &types = GetModuleState().numpy_scalar_types;
-	if (!types) {
-		types = make_uniq<PyObjectHolder>(nb::dict());
-	}
-	return types->obj;
+	return GetOrCreateHeld(&DuckDBPyModuleState::numpy_scalar_types, [] { return nb::dict(); });
 }
 
 void DuckDBPyConnection::SetArrowSources(const nb::object &sources) {
-	auto adapt = sources.attr("adapt");
-	auto nodes = sources.attr("nodes");
+	auto adapt = make_uniq<PyObjectHolder>(sources.attr("adapt"));
+	auto nodes = make_uniq<PyObjectHolder>(sources.attr("nodes"));
 	auto &state = GetModuleState();
-	state.arrow_sources_adapt = make_uniq<PyObjectHolder>(std::move(adapt));
-	state.arrow_sources_nodes = make_uniq<PyObjectHolder>(std::move(nodes));
+	// The replaced holders are dropped after the lock is released
+	nb::ft_lock_guard guard(state.lock);
+	std::swap(state.arrow_sources_adapt, adapt);
+	std::swap(state.arrow_sources_nodes, nodes);
 }
 
-static nb::object ArrowSourcesPart(const unique_ptr<PyObjectHolder> &part) {
-	if (!part) {
+static nb::object ArrowSourcesPart(unique_ptr<PyObjectHolder> DuckDBPyModuleState::*member) {
+	auto &state = GetModuleState();
+	auto held = [&]() -> nb::object {
+		nb::ft_lock_guard guard(state.lock);
+		auto &part = state.*member;
+		return part ? part->obj : nb::object();
+	};
+	auto part = held();
+	if (!part.is_valid()) {
 		// A program can outlive Cleanup; the package is then taken from sys.modules again, never imported anew.
 		auto modules = nb::borrow<nb::dict>(PyImport_GetModuleDict());
 		auto sources = PyDict_GetItemString(modules.ptr(), "duckdb._sources");
 		if (sources) {
 			DuckDBPyConnection::SetArrowSources(nb::borrow(sources));
 		}
+		part = held();
 	}
-	if (!part) {
+	if (!part.is_valid()) {
 		throw InvalidInputException(
 		    "Python Arrow objects cannot be scanned: the duckdb package did not set up duckdb._sources");
 	}
-	return part->obj;
+	return part;
 }
 
 nb::object DuckDBPyConnection::ArrowSourcesAdapt() {
-	return ArrowSourcesPart(GetModuleState().arrow_sources_adapt);
+	return ArrowSourcesPart(&DuckDBPyModuleState::arrow_sources_adapt);
 }
 
 nb::object DuckDBPyConnection::ArrowSourcesNodes() {
-	return ArrowSourcesPart(GetModuleState().arrow_sources_nodes);
+	return ArrowSourcesPart(&DuckDBPyModuleState::arrow_sources_nodes);
 }
 
 ObjectStore::~ObjectStore() {
@@ -1977,12 +2011,20 @@ void DuckDBPyConnection::Exit(DuckDBPyConnection &self, const nb::object &exc_ty
 }
 
 void DuckDBPyConnection::Cleanup() {
-	GetModuleState().default_connection.Release();
-	GetModuleState().import_cache.reset();
-	GetModuleState().consumed_arrow_readers.reset();
-	GetModuleState().numpy_scalar_types.reset();
-	GetModuleState().arrow_sources_adapt.reset();
-	GetModuleState().arrow_sources_nodes.reset();
+	auto &state = GetModuleState();
+	state.default_connection.Release();
+	// Taken out under the lock and dropped after it, since dropping them releases Python references
+	std::shared_ptr<PythonImportCache> import_cache;
+	unique_ptr<PyObjectHolder> held[4];
+	{
+		nb::ft_lock_guard guard(state.lock);
+		state.import_cache_ptr.store(nullptr, std::memory_order_release);
+		import_cache = std::move(state.import_cache);
+		held[0] = std::move(state.consumed_arrow_readers);
+		held[1] = std::move(state.numpy_scalar_types);
+		held[2] = std::move(state.arrow_sources_adapt);
+		held[3] = std::move(state.arrow_sources_nodes);
+	}
 }
 
 bool DuckDBPyConnection::IsPandasDataframe(const nb::object &object) {

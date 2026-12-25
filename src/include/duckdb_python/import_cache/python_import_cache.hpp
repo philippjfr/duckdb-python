@@ -40,9 +40,12 @@ public:
 	ZoneinfoCacheItem zoneinfo;
 
 public:
-	nb::handle AddCache(nb::object item);
+	//! Stores item in slot unless another thread stored one first, and returns what the slot holds. Python code is
+	//! never run under the lock: a loser's object is dropped after it is released.
+	nb::handle AddCache(std::atomic<PyObject *> &slot, nb::object item);
 
 private:
+	nb::ft_mutex lock;
 	vector<nb::object> owned_objects;
 };
 
