@@ -295,9 +295,13 @@ touches the GIL against all five.
    fetch, bind, close, cancel, asking a result whether it still runs) releases the GIL first and takes it back after.
    `PyUtil::GilReleaseIfHeld` and the explicit `nb::gil_scoped_release` scopes are the mechanism; `ConnectionLockGuard`
    releases the GIL while it waits for the connection mutex. Debug builds assert this at the engine wait points with
-   `DUCKDB_PY_ASSERT_GIL_RELEASED()`. Two paths still take the context lock with the GIL held, the transaction that
-   registers a UDF and `LoadExternalExtension`; both run under a claim after the open result check, so no query of that
-   connection can be holding the lock.
+   `DUCKDB_PY_ASSERT_GIL_RELEASED()`. No Python thread waits for a connection's context lock while it holds the GIL,
+   not even under a claim: a thread closing a pending result holds that lock while the result's tasks wait for the GIL.
+   That covers destructors on every path, exception unwinding included: `engine::Result` (a pending or streaming
+   query), `engine::Prepared` (its statement), and `engine::Session` and the appender's `Held` when they are the last
+   owner of a closed connection's context. Those two ask whether the connection is closed, with the GIL held, never the
+   reference count, which `close()` on another thread can lower between the check and the drop. A call that keeps the
+   context across code that can close the connection (any Python code, any release) keeps it in a `Session`.
 2. **An engine task that needs Python takes the GIL through `PyUtil::QueryGil`, once per unit of work.** One block of
    cells, one Arrow batch, one UDF chunk, one file call. Never write `nb::gil_scoped_acquire` on a path an engine
    thread can reach: the gate is where shutdown is decided (rule 5), and a raw acquisition reopens the exit crash. The

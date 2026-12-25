@@ -49,6 +49,8 @@ public:
 	//! Parses a type name on the context. A name that does not parse raises its own error and leaves the caller's
 	//! open transaction usable.
 	static LogicalType ParseTypeName(ClientContext &context, const string &name);
+	//! Parses a type name on the connection, refusing as GetConnection does when the connection is busy
+	static LogicalType ParseTypeName(DuckDBPyConnection &connection, const string &name);
 
 public:
 	bool Equals(const DuckDBPyType &other) const;

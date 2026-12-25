@@ -447,13 +447,24 @@ nb::str DuckDBPyConnection::GetProfilingInformation(const string &format) {
 }
 
 void DuckDBPyConnection::EnableProfiling() {
-	auto &connection = con.GetConnection();
-	connection.EnableProfiling();
+	// The session owns the context for the call, as in RegisterSourceView, and drops it detached if a close() on
+	// another thread made it the last owner
+	auto session = EngineSession();
+	auto &context = session.Context();
+	// The context lock can be held by a bind on another thread that waits to attach for a replacement scan, so it
+	// is waited for detached
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	nb::gil_scoped_release release;
+	context.EnableProfiling();
 }
 
 void DuckDBPyConnection::DisableProfiling() {
-	auto &connection = con.GetConnection();
-	connection.DisableProfiling();
+	// Owned by a session and waited for detached, as in EnableProfiling
+	auto session = EngineSession();
+	auto &context = session.Context();
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	nb::gil_scoped_release release;
+	context.DisableProfiling();
 }
 
 nb::list DuckDBPyConnection::ExtractStatements(const string &query) {
@@ -486,17 +497,22 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::UnregisterUDF(const stri
 	engine::ConnectionClaim claim(context);
 	engine::VerifyNoOpenResult(context);
 
-	context.RunFunctionInTransaction([&]() {
-		// create function
-		auto &catalog = Catalog::GetCatalog(context, SYSTEM_CATALOG);
-		DropInfo info;
-		info.type = CatalogType::SCALAR_FUNCTION_ENTRY;
-		info.SetName(Identifier(name));
-		info.allow_drop_internal = true;
-		info.cascade = false;
-		info.if_not_found = OnEntryNotFound::THROW_EXCEPTION;
-		catalog.DropEntry(context, info);
-	});
+	{
+		// Waited for detached, as in EnableProfiling; dropping the entry runs no Python, since the function's own
+		// reference to the callable lives in registered_functions
+		DUCKDB_PY_ASSERT_GIL_HELD();
+		nb::gil_scoped_release release;
+		context.RunFunctionInTransaction([&]() {
+			auto &catalog = Catalog::GetCatalog(context, SYSTEM_CATALOG);
+			DropInfo info;
+			info.type = CatalogType::SCALAR_FUNCTION_ENTRY;
+			info.SetName(Identifier(name));
+			info.allow_drop_internal = true;
+			info.cascade = false;
+			info.if_not_found = OnEntryNotFound::THROW_EXCEPTION;
+			catalog.DropEntry(context, info);
+		});
+	}
 	registered_functions.erase(entry);
 
 	return shared_from_this();
@@ -525,6 +541,9 @@ DuckDBPyConnection::RegisterScalarUDF(const string &name, const nb::callable &ud
 	engine::VerifyNoOpenResult(context);
 
 	if (context.transaction.HasActiveTransaction()) {
+		// Waited for detached, as in EnableProfiling
+		DUCKDB_PY_ASSERT_GIL_HELD();
+		nb::gil_scoped_release release;
 		context.CancelTransaction();
 	}
 	if (registered_functions.find(name) != registered_functions.end()) {
@@ -533,8 +552,13 @@ DuckDBPyConnection::RegisterScalarUDF(const string &name, const nb::callable &ud
 		                              name);
 	}
 	CreateScalarFunctionInfo info(scalar_function);
-
-	context.RegisterFunction(info);
+	{
+		// Waited for detached, as in EnableProfiling. The function holds the callable as a raw pointer, so copying it
+		// into the catalog runs no Python.
+		DUCKDB_PY_ASSERT_GIL_HELD();
+		nb::gil_scoped_release release;
+		context.RegisterFunction(info);
+	}
 
 	auto dependency = make_uniq<ExternalDependency>();
 	dependency->AddDependency("function", PythonDependencyItem::Create(udf));
@@ -1140,8 +1164,13 @@ nb::tuple DuckDBPyConnection::PrepareScript(const nb::object &query, const nb::o
 }
 
 unordered_set<string> DuckDBPyConnection::GetTableNames(const string &query, bool qualified) {
-	auto &connection = con.GetConnection();
-	return connection.GetTableNames(query, qualified);
+	// Owned by a session and waited for detached, as in EnableProfiling; a replacement scan the bind runs attaches
+	// for itself
+	auto session = EngineSession();
+	auto &context = session.Context();
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	nb::gil_scoped_release release;
+	return context.GetTableNames(query, qualified);
 }
 
 std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::UnregisterPythonObject(const string &name) {
@@ -1291,7 +1320,10 @@ double DuckDBPyConnection::QueryProgress() {
 
 void DuckDBPyConnection::InstallExtension(const string &extension, bool force_install, const nb::object &repository,
                                           const nb::object &repository_url, const nb::object &version) {
-	auto &connection = con.GetConnection();
+	// Owned by a session, as in EnableProfiling: converting the arguments below runs Python, which can close the
+	// connection
+	auto session = EngineSession();
+	auto &context = session.Context();
 
 	auto install_statement = make_uniq<LoadStatement>();
 	install_statement->info = make_uniq<LoadInfo>();
@@ -1328,7 +1360,10 @@ void DuckDBPyConnection::InstallExtension(const string &extension, bool force_in
 	info.repo_is_alias = repository_string.empty() ? false : has_repository;
 	info.version = version_string;
 	info.load_type = force_install ? LoadType::FORCE_INSTALL : LoadType::INSTALL;
-	auto res = connection.Query(std::move(install_statement));
+	// Waited for detached, as in EnableProfiling, and the download needs no GIL either
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	nb::gil_scoped_release release;
+	auto res = context.Query(std::move(install_statement), shared_ptr<ResultFormat>());
 	if (res->HasError()) {
 		res->ThrowError();
 	}
@@ -1342,6 +1377,9 @@ void DuckDBPyConnection::LoadExtension(const string &extension) {
 	engine::ConnectionClaim claim(*connection.context);
 	engine::VerifyNoOpenResult(*connection.context);
 	const ExtensionLoadOptions extension_opts = {extension};
+	// Waited for detached, as in EnableProfiling; loading runs no Python
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	nb::gil_scoped_release release;
 	ExtensionHelper::LoadExternalExtension(*connection.context, extension_opts);
 }
 

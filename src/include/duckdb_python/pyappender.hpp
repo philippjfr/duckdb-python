@@ -78,8 +78,17 @@ private:
 	//! Each call holds both until it returns: a connection closed mid-call keeps its context and database until then,
 	//! and the database's wrapper lets a reconnect to the same file join it instead of waiting for it to shut down
 	struct Held {
+		//! The connection both came from, which outlives the hold: the appender, or a factory's caller, holds it
+		const DuckDBPyConnection *owner;
 		shared_ptr<DuckDB> database;
 		shared_ptr<ClientContext> context;
+		//! The last reference to a closed connection's context or database can be this one, and dropping it waits for
+		//! the context lock, so a closed connection's are dropped without the GIL, as close() drops them. Otherwise
+		//! the GIL is kept, since giving it up on every appender call lets any other Python thread take it for a
+		//! switch interval. Whether the connection is closed is asked with the GIL held, which close() needs to let
+		//! go of both, so an open one keeps its own references until the drop is done; the reference counts would
+		//! not do, since close() can lower them between the check and the drop.
+		~Held();
 	};
 	Held Hold() const;
 	static Value Convert(ClientContext &context, const nb::handle &object, const LogicalType &type);

@@ -89,12 +89,21 @@ public:
 	bool Claimed() const {
 		return busy;
 	}
+	//! Set when the Python connection lets go of the context, with the GIL held; read with it held, so a reader that
+	//! finds it unset knows the connection keeps its own reference to the context until the reader lets go of the GIL
+	void MarkClosed() {
+		closed.store(true, std::memory_order_release);
+	}
+	bool Closed() const {
+		return closed.load(std::memory_order_acquire);
+	}
 
 private:
 	friend class ConnectionClaim;
 
 	atomic<bool> admitted_during_exit {false};
 	atomic<bool> busy {false};
+	atomic<bool> closed {false};
 	mutex lock;
 	weak_ptr<Result> dbapi_result;
 	//! Both belong to the thread binding the statement, so another thread's bind on the context does not see them
@@ -197,14 +206,36 @@ void NameRefusal(ClientContext &context, const std::exception &error);
 //! A prepared statement with the tables its replacement scans resolved. A rebind at submission, after the
 //! catalog moved, finds the same tables instead of looking the names up again where the result is read.
 struct Prepared {
+	Prepared() = default;
+	Prepared(Prepared &&) = default;
+	Prepared &operator=(Prepared &&other) noexcept;
+	//! Dropping the statement takes the context lock, which a bind on another thread can hold while it waits to take
+	//! the GIL for a replacement scan or a UDF, so the statement is dropped without the GIL on every path, the
+	//! unwinding of an exception included
+	~Prepared();
+
 	unique_ptr<PreparedStatement> statement;
 	ResolvedTables tables;
+
+private:
+	void DropStatement() noexcept;
 };
 
 //! The statements, prepared statements and results of one engine connection
 class Session {
 public:
 	explicit Session(shared_ptr<ClientContext> context);
+	Session(const Session &) = default;
+	Session(Session &&) = default;
+	Session &operator=(const Session &) = default;
+	Session &operator=(Session &&) = default;
+	//! A connection closed on another thread can leave this the last reference to its context, and dropping that waits
+	//! for the context lock, so the context of a closed connection is dropped without the GIL, as close() drops it.
+	//! Whether the connection is closed is asked rather than the reference count, which close() can lower between the
+	//! check and the drop. The answer holds because a Session is dropped either while its thread holds the GIL, which
+	//! close() needs to let go of the context, or while another reference the caller holds outlives it, as the
+	//! appender's does.
+	~Session();
 
 public:
 	ClientContext &Context() const {

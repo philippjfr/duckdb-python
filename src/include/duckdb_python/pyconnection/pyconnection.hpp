@@ -225,6 +225,9 @@ public:
 		}
 	};
 	Released Release() {
+		if (state) {
+			state->MarkClosed();
+		}
 		Released released;
 		released.connection = std::move(connection);
 		released.state = std::move(state);

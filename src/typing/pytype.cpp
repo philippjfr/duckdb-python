@@ -7,6 +7,7 @@
 #include "duckdb_python/python_conversion.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/main/client_context.hpp"
 
 namespace duckdb {
 
@@ -130,7 +131,7 @@ static LogicalType FromString(const string &type_str, std::shared_ptr<DuckDBPyCo
 	if (!pycon) {
 		pycon = DuckDBPyConnection::DefaultConnection();
 	}
-	return DuckDBPyType::ParseTypeName(*pycon->con.GetConnection().context, type_str);
+	return DuckDBPyType::ParseTypeName(*pycon, type_str);
 }
 
 static bool IsAbstractNumpyScalar(const nb::handle &type, NumpyCacheItem &numpy) {
@@ -423,6 +424,17 @@ LogicalType DuckDBPyType::ParseTypeName(ClientContext &context, const string &na
 		refusal.Throw();
 	}
 	return type;
+}
+
+LogicalType DuckDBPyType::ParseTypeName(DuckDBPyConnection &connection, const string &name) {
+	auto context = connection.con.GetConnection().context;
+	// Waiting for the context lock attached would hold up a thread that holds it while it waits to take the GIL for a
+	// replacement scan or a UDF
+	PyUtil::GilReleaseIfHeld release;
+	// Moved here so it is dropped detached on every path, since a close() on another thread can leave it the context's
+	// last reference, and dropping that waits for the context lock
+	auto held = std::move(context);
+	return ParseTypeName(*held, name);
 }
 
 bool DuckDBPyType::TryConvert(const nb::object &object, std::unique_ptr<DuckDBPyType> &result) {

@@ -369,7 +369,7 @@ std::unique_ptr<DuckDBPyAppender> DuckDBPyAppender::ForTable(std::shared_ptr<Duc
                                                              const std::optional<nb::list> &columns,
                                                              const string &action_name,
                                                              const std::optional<nb::list> &key) {
-	Held held {connection->con.ShareDatabase(), connection->con.GetConnection().context};
+	Held held {connection.get(), connection->con.ShareDatabase(), connection->con.GetConnection().context};
 	RefuseInsideAnAbortedTransaction(*held.context);
 	auto requested = ListedNames(columns);
 	auto keyed = ListedNames(key);
@@ -417,7 +417,7 @@ std::unique_ptr<DuckDBPyAppender> DuckDBPyAppender::ForTable(std::shared_ptr<Duc
 std::unique_ptr<DuckDBPyAppender> DuckDBPyAppender::ForQuery(std::shared_ptr<DuckDBPyConnection> connection,
                                                              const string &dml, const nb::dict &columns,
                                                              const std::optional<string> &source) {
-	Held held {connection->con.ShareDatabase(), connection->con.GetConnection().context};
+	Held held {connection.get(), connection->con.ShareDatabase(), connection->con.GetConnection().context};
 	RefuseInsideAnAbortedTransaction(*held.context);
 	// Converting a name or a type can run Python code that changes the dict, so both passes read one copy of it
 	vector<std::pair<nb::object, nb::object>> declared;
@@ -473,8 +473,19 @@ void DuckDBPyAppender::ThrowIfClosed() const {
 	RefuseClosed(*connection);
 }
 
+DuckDBPyAppender::Held::~Held() {
+	if (!owner->con.ConnectionIsClosed()) {
+		context.reset();
+		database.reset();
+		return;
+	}
+	PyUtil::GilReleaseIfHeld release;
+	context.reset();
+	database.reset();
+}
+
 DuckDBPyAppender::Held DuckDBPyAppender::Hold() const {
-	return {connection->con.ShareDatabase(), connection->con.GetConnectionWhileBusy().context};
+	return {connection.get(), connection->con.ShareDatabase(), connection->con.GetConnectionWhileBusy().context};
 }
 
 void DuckDBPyAppender::ThrowIfBroken() const {

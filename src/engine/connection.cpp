@@ -322,8 +322,39 @@ static void NameRefusal(ConnectionState &state, QueryResult &handle) {
 	}
 }
 
+void Prepared::DropStatement() noexcept {
+	if (!statement) {
+		return;
+	}
+	PyUtil::GilReleaseIfHeld release;
+	try {
+		statement.reset();
+	} catch (...) { // NOLINT: called from a destructor
+	}
+}
+
+Prepared &Prepared::operator=(Prepared &&other) noexcept {
+	if (this != &other) {
+		DropStatement();
+		statement = std::move(other.statement);
+		tables = std::move(other.tables);
+	}
+	return *this;
+}
+
+Prepared::~Prepared() {
+	DropStatement();
+}
+
 Session::Session(shared_ptr<ClientContext> context_p)
     : context(std::move(context_p)), state(ConnectionState::Get(*context)), registry(SourceRegistry::Get(*context)) {
+}
+
+Session::~Session() {
+	if (state && state->Closed()) {
+		PyUtil::GilReleaseIfHeld release;
+		context.reset();
+	}
 }
 
 Prepared Session::Prepare(unique_ptr<SQLStatement> statement) {
