@@ -1,9 +1,11 @@
 # ruff: noqa: F841
-"""Thread hammers for state that threads share through the binding.
+"""Thread hammers for the state the binding shares between threads.
 
-Each scenario runs in a fresh interpreter, so a hang or an interpreter abort fails one test instead of the run, and a
-hang ends at a deadline with every thread's stack. Threads meet at a barrier before every round, so their calls
-overlap as much as the scheduler allows.
+Each scenario runs in a fresh interpreter: its first round meets the lazily created module state (the import cache
+and the caches behind the conversions) cold, and an interpreter abort fails one test instead of the run. Threads
+meet at a barrier before every round, so their calls overlap as much as the scheduler allows. On a free-threaded
+build the children inherit the environment and so run with the GIL off unless PYTHON_GIL says otherwise; on other
+builds they check the same behaviour with the GIL.
 
 DUCKDB_HAMMER_ROUNDS sets the rounds per scenario.
 """
@@ -14,6 +16,7 @@ import os
 import platform
 import subprocess
 import sys
+import sysconfig
 import threading
 import traceback
 
@@ -29,11 +32,20 @@ THREADS = 8
 # A child that hangs dumps every thread's stack and exits once this many seconds have passed
 DEADLINE = 240
 DONE = "HAMMER DONE"
+# A free-threaded build runs the children without the GIL unless PYTHON_GIL turns it on, so a child that reports the
+# GIL on was turned into a GIL run by an import, and would no longer test what it is meant to
+GIL_OFF = bool(sysconfig.get_config_var("Py_GIL_DISABLED")) and os.environ.get("PYTHON_GIL") != "1"
 
 
 SCENARIOS = [
-    ("one_connection", ROUNDS),
+    ("cold_conversions", ROUNDS),
+    ("shared_cursors", ROUNDS),
+    ("close_while_in_use", ROUNDS),
     ("close_while_held", ROUNDS),
+    ("engine_threads_share_python_data", max(ROUNDS // 4, 1)),
+    ("types_and_expressions", ROUNDS),
+    ("one_connection", ROUNDS),
+    ("object_store", ROUNDS),
 ]
 
 
@@ -48,6 +60,8 @@ def test_hammer(scenario: str, rounds: int) -> None:
         out, err = child.communicate()
     assert child.returncode == 0, f"exit status {child.returncode}\n{out[-2000:]}\n{err[-8000:]}"
     assert DONE in out, f"{out[-2000:]}\n{err[-8000:]}"
+    if GIL_OFF:
+        assert f"{DONE} without the GIL" in out, f"the child ran with the GIL on\n{out[-2000:]}\n{err[-8000:]}"
 
 
 # Everything below runs in the child interpreter.
@@ -101,9 +115,343 @@ def _allowed(error: BaseException, *needles: str) -> bool:
     return any(needle in message for needle in needles)
 
 
+# A cursor closed by its connection between execute() and a fetch has no open result set any more
 CLOSED = ("closed", "Connection has already been closed", "No open result set")
 BUSY = ("busy with another call", "inside a query cannot use that query's connection")
 UNFINISHED = ("unfinished result from execute()",)
+
+
+def cold_conversions(rounds: int, threads: int) -> None:
+    """Every result conversion path, first used by several threads at once, then over and over."""
+    import polars as pl
+    import pyarrow as pa
+
+    import duckdb
+    import numpy as np
+    import pandas as pd
+
+    con = duckdb.connect()
+    con.execute(
+        """
+        CREATE TABLE t AS SELECT
+            range AS i,
+            range::VARCHAR AS s,
+            range * 0.5 AS d,
+            (range * 1.25)::DECIMAL(10, 2) AS dec,
+            DATE '2024-01-01' + range::INTEGER AS day,
+            TIMESTAMP '2024-01-01 00:00:00' + INTERVAL (range) SECOND AS ts,
+            INTERVAL (range) MINUTE AS iv,
+            uuid() AS id,
+            [range, range + 1] AS l,
+            {'a': range, 'b': range::VARCHAR} AS st,
+            MAP {'k': range} AS m,
+            CASE WHEN range % 3 = 0 THEN NULL ELSE range END AS maybe
+        FROM range(200)
+        """
+    )
+    cursors = [con.cursor() for _ in range(threads)]
+    rows = 200
+
+    def to_df(c):
+        assert len(c.sql("SELECT * FROM t").df()) == rows
+
+    def to_arrow(c):
+        assert c.sql("SELECT * FROM t").arrow().read_all().num_rows == rows
+
+    def to_arrow_table(c):
+        assert c.sql("SELECT * FROM t").to_arrow_table().num_rows == rows
+
+    def to_polars(c):
+        # polars reads no INTERVAL column
+        assert c.sql("SELECT * EXCLUDE (iv) FROM t").pl().height == rows
+
+    def to_numpy(c):
+        assert len(c.sql("SELECT * FROM t").fetchnumpy()["l"]) == rows
+
+    def to_rows(c):
+        assert len(c.sql("SELECT * FROM t").fetchall()) == rows
+
+    def dbapi(c):
+        c.execute("SELECT * FROM t WHERE i < ?", [rows])
+        assert len(c.description) == 12
+        assert len(c.fetchdf()) == rows
+
+    def from_python(c):
+        frame = pd.DataFrame({"x": np.arange(rows), "y": [str(v) for v in range(rows)]})
+        arrow_table = pa.table({"x": list(range(rows))})
+        lazy = pl.LazyFrame({"x": list(range(rows))})
+        assert c.sql("SELECT count(*) FROM frame").fetchall()[0][0] == rows
+        assert c.sql("SELECT count(*) FROM arrow_table").fetchall()[0][0] == rows
+        assert c.sql("SELECT count(*) FROM lazy").fetchall()[0][0] == rows
+        assert c.execute("SELECT ?::INTEGER[], ?, ?", [[1, 2], {"a": 1}, 1.5]).fetchall()[0][0] == [1, 2]
+
+    paths = [to_df, to_arrow, to_arrow_table, to_polars, to_numpy, to_rows, dbapi, from_python]
+
+    def work(index: int, round_index: int) -> None:
+        # Two threads on each path in a round, every path on every thread over the rounds
+        paths[(index // 2 + round_index) % len(paths)](cursors[index])
+
+    _Hammer(threads, rounds).run(work)
+
+
+def shared_cursors(rounds: int, threads: int) -> None:
+    """Cursors of one connection register, read and unregister Python data concurrently.
+
+    The threads also register on the shared connection itself, and close their cursors.
+    """
+    import pyarrow as pa
+
+    import duckdb
+    import pandas as pd
+
+    con = duckdb.connect()
+    frames = [pd.DataFrame({"a": range(index, index + 100)}) for index in range(threads)]
+    tables = [pa.table({"a": list(range(index, index + 100))}) for index in range(threads)]
+
+    def work(index: int, round_index: int) -> None:
+        cursor = con.cursor()
+        name = f"v{index}"
+        data = frames[index] if round_index % 2 else tables[index]
+        cursor.register(name, data)
+        expected = sum(range(index, index + 100))
+        assert cursor.execute(f"SELECT sum(a) FROM {name}").fetchall()[0][0] == expected
+        assert cursor.sql(f"SELECT count(*) FROM {name}").fetchall()[0][0] == 100
+        cursor.unregister(name)
+        # The shared connection's own registry, written by every thread
+        try:
+            con.register(f"shared{index}", data)
+            con.unregister(f"shared{index}")
+        except duckdb.Error as error:
+            if not _allowed(error, *BUSY):
+                raise
+        if round_index % 3:
+            cursor.close()
+
+    _Hammer(threads, rounds).run(work)
+    con.close()
+
+
+def close_while_in_use(rounds: int, threads: int) -> None:
+    """A connection closed while other threads open cursors on it and run queries on them."""
+    import duckdb
+
+    state = {}
+
+    def before_round() -> None:
+        state["con"] = duckdb.connect(config={"threads": 2})
+        state["con"].execute("CREATE TABLE t AS SELECT range AS i FROM range(1000)")
+
+    def work(index: int, round_index: int) -> None:
+        con = state["con"]
+        if index == 0:
+            try:
+                con.close()
+            except duckdb.Error as error:
+                # A cursor still running a query refuses to close
+                if not _allowed(error, *BUSY):
+                    raise
+            return
+        try:
+            cursor = con.cursor()
+            for _ in range(3):
+                assert cursor.execute("SELECT sum(i) FROM t").fetchall()[0][0] == 499500
+                assert len(cursor.sql("SELECT * FROM t").fetchnumpy()["i"]) == 1000
+            cursor.close()
+        except duckdb.Error as error:
+            if not _allowed(error, *CLOSED, *BUSY):
+                raise
+
+    _Hammer(threads, rounds, before_round).run(work)
+
+
+def close_while_held(rounds: int, threads: int) -> None:
+    """A connection closed while other threads append to it through appenders and register data on it.
+
+    Each call that holds the connection's context when the close drops it is left its last owner, and has to destroy
+    the context without the GIL, as close() does.
+    """
+    import time
+
+    import duckdb
+    import pandas as pd
+
+    frame = pd.DataFrame({"a": range(10)})
+    base = duckdb.connect()
+    base.execute("CREATE TABLE t (a BIGINT)")
+    state = {}
+
+    def before_round() -> None:
+        # A connection of its own for each pair of threads: one closes it while the other uses it. The first pair's
+        # is a fresh database, which its close destroys; the others are cursors of one database, which are cheaper
+        # to make, so a round can hold more closes.
+        fresh = duckdb.connect()
+        fresh.execute("CREATE TABLE t (a BIGINT)")
+        state["cons"] = cons = [fresh] + [base.cursor() for _ in range(threads // 2 - 1)]
+        state["appenders"] = [con.appender("t") for con in cons]
+        state["calls"] = [0] * threads
+
+    def work(index: int, round_index: int) -> None:
+        pair = index // 2
+        if pair >= len(state["cons"]):
+            return
+        con = state["cons"][pair]
+        calls = state["calls"]
+        if index % 2 == 0:
+            # Closes once the other thread has made a call, so the close lands while it still makes them
+            while not calls[index + 1] and not hammer.errors:
+                # Gives up the GIL, which the other thread needs for its call
+                time.sleep(0.0001)
+            while True:
+                try:
+                    con.close()
+                except duckdb.Error as error:  # noqa: PERF203
+                    # Refused while the other thread's registration runs a statement on the connection; retried at
+                    # once, so the close lands as soon as the statement ends, as near the other thread's next steps
+                    # as it can
+                    if not _allowed(error, *BUSY):
+                        raise
+                else:
+                    return
+        appender = state["appenders"][pair]
+        while not hammer.errors:
+            try:
+                # A registration holds the context in a session across its statements, an appender call in its hold
+                if calls[index] % 2:
+                    con.register("v", frame)
+                    con.unregister("v")
+                else:
+                    appender.append_row(index)
+            except duckdb.Error as error:
+                if _allowed(error, *CLOSED):
+                    return
+                if not _allowed(error, *BUSY):
+                    raise
+            calls[index] += 1
+
+    # With the GIL, every wait of a closing thread above costs a switch interval
+    sys.setswitchinterval(0.0001)
+    hammer = _Hammer(threads, rounds, before_round)
+    hammer.run(work)
+    base.close()
+
+
+def engine_threads_share_python_data(rounds: int, threads: int) -> None:
+    """Engine threads of one query share Python data while other connections run the same.
+
+    The threads convert one object column, read one file through a Python file system, or call Python UDFs on data
+    a replacement scan found in the caller's frame.
+    """
+    import polars as pl
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+    from fsspec.implementations.memory import MemoryFileSystem
+
+    import duckdb
+    import numpy as np
+    import pandas as pd
+
+    # Spans several scan partitions, so the engine threads of one query read it at once; the integers among the
+    # strings are converted to str as they are read
+    rows = 4 * 102400
+    cells = np.full(rows, "x", dtype=object)
+    cells[::8] = np.arange(0, rows, 8)
+    mixed = pd.DataFrame({"s": pd.Series(cells, dtype=object)})
+    expected_mixed = (rows, rows // 8 + 1, rows - rows // 8)
+
+    filesystem = MemoryFileSystem(skip_instance_cache=True)
+    filesystem.store = {}
+    filesystem.pseudo_dirs = [""]
+    with filesystem.open("hammer.parquet", "wb") as out:
+        pq.write_table(pa.table({"a": np.arange(rows)}), out, row_group_size=rows // 16)
+    expected_parquet = (rows, sum(range(rows)))
+
+    def twice(x):
+        return x * 2
+
+    def plus_one(x):
+        return pc.add(x, 1)
+
+    udf_rows = 20000
+    expected_udfs = (2 * sum(range(udf_rows)), sum(range(udf_rows)) + udf_rows)
+
+    connections = []
+    for _ in range(threads):
+        con = duckdb.connect(config={"threads": 4})
+        con.register_filesystem(filesystem)
+        con.register("mixed", mixed)
+        con.create_function("twice", twice, ["BIGINT"], "BIGINT")
+        con.create_function("plus_one", plus_one, ["BIGINT"], "BIGINT", type="arrow")
+        connections.append(con)
+
+    def work(index: int, round_index: int) -> None:
+        con = connections[index]
+        kind = (index + round_index) % 3
+        if kind == 0:
+            query = "SELECT count(*), count(DISTINCT s), count(*) FILTER (WHERE s = 'x') FROM mixed"
+            assert con.sql(query).fetchall()[0] == expected_mixed
+        elif kind == 1:
+            query = "SELECT count(*), sum(a) FROM read_parquet('memory://hammer.parquet')"
+            assert con.sql(query).fetchall()[0] == expected_parquet
+        else:
+            make = (pd.DataFrame, pa.table, pl.DataFrame)[index // 3 % 3]
+            source = make({"a": np.arange(udf_rows)})
+            query = "SELECT sum(twice(a)), sum(plus_one(a)) FROM source"
+            assert con.sql(query).fetchall()[0] == expected_udfs
+
+    _Hammer(threads, rounds).run(work)
+    for con in connections:
+        con.close()
+
+
+def types_and_expressions(rounds: int, threads: int) -> None:
+    """Type and expression objects created on one thread and used and freed on another."""
+    import duckdb
+
+    con = duckdb.connect()
+    # The objects one thread made in a round, used and dropped by the next thread in the following round
+    handoff: list[list[object] | None] = [None] * threads
+
+    def make(index: int, round_index: int) -> list[object]:
+        cursor = con.cursor()
+        integer = duckdb.sqltype("INTEGER")
+        return [
+            integer,
+            duckdb.list_type(integer),
+            duckdb.struct_type({"x": integer, "y": duckdb.sqltype("VARCHAR")}),
+            duckdb.map_type(integer, duckdb.sqltype("VARCHAR")),
+            duckdb.decimal_type(10, index % 10),
+            cursor.type("STRUCT(a INTEGER, b VARCHAR[])"),
+            duckdb.ColumnExpression("a") + duckdb.ConstantExpression(round_index),
+            duckdb.FunctionExpression("abs", duckdb.ColumnExpression("a")),
+            duckdb.CaseExpression(duckdb.ColumnExpression("a") > 5, duckdb.ConstantExpression("big")).otherwise(
+                duckdb.ConstantExpression("small")
+            ),
+            cursor,
+        ]
+
+    def work(index: int, round_index: int) -> None:
+        received = handoff[(index - 1) % threads]
+        if received is not None:
+            _integer, listed, struct, mapped, decimal, parsed, plus, absolute, case, cursor = received
+            assert str(listed) == "INTEGER[]"
+            assert [str(child) for _, child in struct.children] == ["INTEGER", "VARCHAR"]
+            assert str(mapped) == "MAP(INTEGER, VARCHAR)"
+            assert decimal.id == "decimal"
+            assert str(parsed) == "STRUCT(a INTEGER, b VARCHAR[])"
+            relation = cursor.sql("SELECT range AS a, range::VARCHAR AS b FROM range(10)")
+            assert len(relation.select(plus, absolute, case).fetchall()) == 10
+            cursor.close()
+        # Everything received is dropped here, on a thread other than the one that made it
+        made = make(index, round_index)
+        # Wait until every thread has read its neighbour's slot before any slot is replaced
+        hammer.barrier.wait()
+        handoff[index] = made
+
+    hammer = _Hammer(threads, rounds)
+    hammer.run(work)
+    handoff[:] = [None] * threads
+    con.close()
 
 
 def one_connection(rounds: int, threads: int) -> None:
@@ -365,8 +713,7 @@ def one_connection(rounds: int, threads: int) -> None:
 
     def work(index: int, round_index: int) -> None:
         if index == 0:
-            # Runs while the other threads are inside calls and waiting on locks, so what they left in reference
-            # cycles is destroyed on this thread
+            # Stops the world while the other threads are attached, inside calls and waiting on locks
             for _ in range(4):
                 gc.collect()
             return
@@ -395,75 +742,32 @@ def one_connection(rounds: int, threads: int) -> None:
         assert not never, f"calls that never succeeded: {never}"
 
 
-def close_while_held(rounds: int, threads: int) -> None:
-    """A connection closed while other threads append to it through appenders and register data on it.
-
-    Each call that holds the connection's context when the close drops it is left its last owner, and has to destroy
-    the context without the GIL, as close() does. register() runs Python while it holds the context, which hands the
-    GIL to the closing thread.
-    """
-    import time
+def object_store(rounds: int, threads: int) -> None:
+    """Cursors of a fresh database read Python file objects at once, so the object store is first used concurrently."""
+    import io
 
     import duckdb
-    import pandas as pd
 
-    frame = pd.DataFrame({"a": range(10)})
-    base = duckdb.connect()
-    base.execute("CREATE TABLE t (a BIGINT)")
+    rows = 100
+    text = "a,b\n" + "".join(f"{i},x{i}\n" for i in range(rows))
     state = {}
 
     def before_round() -> None:
-        # A connection of its own for each pair of threads: one closes it while the other uses it. The first pair's
-        # is a fresh database, which its close destroys; the others are cursors of one database, which are cheaper
-        # to make, so a round can hold more closes.
-        fresh = duckdb.connect()
-        fresh.execute("CREATE TABLE t (a BIGINT)")
-        state["cons"] = cons = [fresh] + [base.cursor() for _ in range(threads // 2 - 1)]
-        state["appenders"] = [con.appender("t") for con in cons]
-        state["calls"] = [0] * threads
+        if "con" in state:
+            state["con"].close()
+        # A fresh database each round, whose object store the round's first reads create
+        state["con"] = duckdb.connect()
+        state["cursors"] = [state["con"].cursor() for _ in range(threads)]
 
     def work(index: int, round_index: int) -> None:
-        pair = index // 2
-        if pair >= len(state["cons"]):
-            return
-        con = state["cons"][pair]
-        calls = state["calls"]
-        if index % 2 == 0:
-            # Closes once the other thread has made a call, so the close lands while it still makes them
-            while not calls[index + 1] and not hammer.errors:
-                # Gives up the GIL, which the other thread needs for its call
-                time.sleep(0.0001)
-            while True:
-                try:
-                    con.close()
-                except duckdb.Error as error:  # noqa: PERF203
-                    # Refused while the other thread's registration runs a statement on the connection; retried at
-                    # once, so the close lands as soon as the statement ends
-                    if not _allowed(error, *BUSY):
-                        raise
-                else:
-                    return
-        appender = state["appenders"][pair]
-        while not hammer.errors:
-            try:
-                # A registration holds the context in a session across its statements, an appender call in its hold
-                if calls[index] % 2:
-                    con.register("v", frame)
-                    con.unregister("v")
-                else:
-                    appender.append_row(index)
-            except duckdb.Error as error:
-                if _allowed(error, *CLOSED):
-                    return
-                if not _allowed(error, *BUSY):
-                    raise
-            calls[index] += 1
+        cursor = state["cursors"][index]
+        source = io.StringIO(text) if (index + round_index) % 2 else io.BytesIO(text.encode())
+        relation = cursor.read_csv(source)
+        assert relation.aggregate("sum(a)").fetchall()[0][0] == sum(range(rows))
+        assert len(cursor.read_csv(io.StringIO(text)).fetchall()) == rows
 
-    # Every wait of a closing thread above costs a switch interval
-    sys.setswitchinterval(0.0001)
-    hammer = _Hammer(threads, rounds, before_round)
-    hammer.run(work)
-    base.close()
+    _Hammer(threads, rounds, before_round).run(work)
+    state["con"].close()
 
 
 def _main(argv: list[str]) -> None:
@@ -475,7 +779,8 @@ def _main(argv: list[str]) -> None:
     # rather than concurrent first imports of these packages. polars also imports numpy lazily on first use, which
     # is not safe from several threads at once, so one frame from numpy is built up front.
     import polars
-    import pyarrow  # noqa: F401
+    import pyarrow
+    import pyarrow.compute  # noqa: F401
 
     import numpy
     import pandas  # noqa: F401
@@ -484,7 +789,8 @@ def _main(argv: list[str]) -> None:
 
     scenario, rounds, threads = argv[1], int(argv[2]), int(argv[3])
     globals()[scenario](rounds, threads)
-    print(DONE)
+    gil = sys._is_gil_enabled() if hasattr(sys, "_is_gil_enabled") else True
+    print(DONE, "with the GIL" if gil else "without the GIL")
     sys.stdout.flush()
 
 
