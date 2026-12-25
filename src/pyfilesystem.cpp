@@ -119,6 +119,8 @@ void PythonFilesystem::Write(FileHandle &handle, void *buffer, int64_t nr_bytes,
 	PyUtil::QueryGil gil(nullptr, PythonFileHandle::OpenedDuringExit(handle));
 	CallPython([&]() -> void {
 		auto &py_handle = PythonFileHandle::GetHandle(handle);
+		// Seeks and writes as one step on the file object, which other handles can share; see the positional Read
+		nb::ft_object_guard position(py_handle);
 		py_handle.attr("seek")(location);
 		auto data = nb::bytes(const_char_ptr_cast(buffer), nr_bytes);
 		py_handle.attr("write")(data);
@@ -146,6 +148,11 @@ void PythonFilesystem::Read(duckdb::FileHandle &handle, void *buffer, int64_t nr
 	PyUtil::QueryGil gil(nullptr, PythonFileHandle::OpenedDuringExit(handle));
 	CallPython([&]() -> void {
 		auto &py_handle = PythonFileHandle::GetHandle(handle);
+		// Seeks and reads as one step on the file object, which the threads of a query and other handles share: an
+		// fsspec memory file system opens every file for reading as the same object. With the GIL nothing ran in
+		// between when the object is native, as a BytesIO is; without it, a critical section on the object keeps
+		// that, and like the GIL it is let go only while the object's own code blocks.
+		nb::ft_object_guard position(py_handle);
 		py_handle.attr("seek")(location);
 		nb::bytes data = nb::bytes(py_handle.attr("read")(nr_bytes));
 		// This overload must populate exactly nr_bytes: DuckDB assumes the whole buffer is filled. A short read
