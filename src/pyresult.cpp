@@ -460,18 +460,15 @@ static void RequireArrowFormat(const engine::Result &result) {
 	}
 }
 
-template <typename T>
-T DuckDBPyResult::RunWithArrowSchema(const std::function<T(const ArrowSchema &)> &fun, bool dedup_col_names) {
-	D_ASSERT(!Empty());
-	auto identifiers = ResultNames();
-	if (dedup_col_names) {
-		QueryResult::DeduplicateColumns(identifiers);
+vector<unique_ptr<ArrowArrayWrapper>> DuckDBPyResult::TakeArrowArrays(const vector<string> *schema_names,
+                                                                      ArrowSchema *schema) {
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	nb::gil_scoped_release release;
+	if (schema_names) {
+		// Building the schema waits for the context lock too, so it shares the release the arrays need
+		result->BuildArrowSchema(*schema_names, *schema);
 	}
-	auto names = IdentifiersToStrings(identifiers);
-
-	ArrowSchema arrow_schema;
-	result->BuildArrowSchema(names, arrow_schema);
-	return fun(arrow_schema);
+	return result->TakeArrays(DuckDBPyConnection::CheckSignals);
 }
 
 duckdb::pyarrow::Table DuckDBPyResult::FetchArrowTable(const idx_t rows_per_batch, const bool to_polars) {
@@ -479,8 +476,15 @@ duckdb::pyarrow::Table DuckDBPyResult::FetchArrowTable(const idx_t rows_per_batc
 		throw InvalidInputException("There is no query result");
 	}
 	RequireArrowFormat(*result);
-	return RunWithArrowSchema<duckdb::pyarrow::Table>(
-	    [&](const ArrowSchema &schema) -> duckdb::pyarrow::Table { return ConvertToArrowTable(schema); }, to_polars);
+	auto identifiers = ResultNames();
+	if (to_polars) {
+		QueryResult::DeduplicateColumns(identifiers);
+	}
+	auto names = IdentifiersToStrings(identifiers);
+	// Released by the wrapper when taking the arrays throws; the import into pyarrow takes it over
+	ArrowSchemaWrapper schema;
+	auto arrays = TakeArrowArrays(&names, &schema.arrow_schema);
+	return ConvertToArrowTable(schema.arrow_schema, std::move(arrays));
 }
 
 duckdb::pyarrow::Table DuckDBPyResult::FetchArrowTable(ArrowSchema &schema) {
@@ -488,17 +492,12 @@ duckdb::pyarrow::Table DuckDBPyResult::FetchArrowTable(ArrowSchema &schema) {
 		throw InvalidInputException("There is no query result");
 	}
 	RequireArrowFormat(*result);
-	return ConvertToArrowTable(schema);
+	return ConvertToArrowTable(schema, TakeArrowArrays(nullptr, nullptr));
 }
 
-duckdb::pyarrow::Table DuckDBPyResult::ConvertToArrowTable(const ArrowSchema &schema) {
+duckdb::pyarrow::Table DuckDBPyResult::ConvertToArrowTable(const ArrowSchema &schema,
+                                                           vector<unique_ptr<ArrowArrayWrapper>> arrays) {
 	auto pyarrow_schema = pyarrow::ToPyArrowSchema(schema);
-	vector<unique_ptr<ArrowArrayWrapper>> arrays;
-	{
-		DUCKDB_PY_ASSERT_GIL_HELD();
-		nb::gil_scoped_release release;
-		arrays = result->TakeArrays(DuckDBPyConnection::CheckSignals);
-	}
 	nb::list batches;
 	for (auto &array : arrays) {
 		ArrowArray data;

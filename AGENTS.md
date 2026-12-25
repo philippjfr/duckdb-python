@@ -302,6 +302,10 @@ touches the GIL against all five.
    owner of a closed connection's context. Those two ask whether the connection is closed, with the GIL held, never the
    reference count, which `close()` on another thread can lower between the check and the drop. A call that keeps the
    context across code that can close the connection (any Python code, any release) keeps it in a `Session`.
+   Each release costs a GIL build about one switch interval whenever another Python thread is busy, so a call releases
+   only where it waits: between transactions a built-in type name is parsed without the catalog, under the claim but
+   without the context lock (`ConnectionState` learns of transactions from the engine's callbacks), and a wait goes
+   inside a release the call already makes where it has one (`FetchArrowTable`, `executemany`, including its errors).
 2. **An engine task that needs Python takes the GIL through `PyUtil::QueryGil`, once per unit of work.** One block of
    cells, one Arrow batch, one UDF chunk, one file call. Never write `nb::gil_scoped_acquire` on a path an engine
    thread can reach: the gate is where shutdown is decided (rule 5), and a raw acquisition reopens the exit crash. The

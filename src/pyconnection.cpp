@@ -715,10 +715,12 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::ExecuteMany(const nb::ob
 	if (last_statement) {
 		auto prep = PrepareQuery(std::move(last_statement));
 
-		// Execute once for every set of parameters that are provided
-		for (auto parameters : outer_list) {
-			auto params = nb::borrow<nb::object>(parameters);
-			query_result = ExecuteInternal(prep, std::move(params), statements);
+		// Execute once for every set of parameters that are provided. The list is this call's own copy, so the last
+		// set is known up front.
+		auto count = outer_list.size();
+		for (size_t index = 0; index < count; index++) {
+			auto params = nb::borrow<nb::object>(outer_list[index]);
+			query_result = ExecuteInternal(prep, std::move(params), statements, index + 1 == count);
 			auto changed_rows = query_result->ChangedRows();
 			if (changed_rows >= 0) {
 				total_changed_rows = (total_changed_rows < 0 ? 0 : total_changed_rows) + changed_rows;
@@ -858,7 +860,7 @@ engine::Prepared DuckDBPyConnection::PrepareQuery(unique_ptr<SQLStatement> state
 }
 
 shared_ptr<engine::Result> DuckDBPyConnection::ExecuteInternal(engine::Prepared &prep, nb::object params,
-                                                               engine::StatementGroup &statements) {
+                                                               engine::StatementGroup &statements, bool last) {
 	if (params.is_none()) {
 		params = nb::list();
 	}
@@ -878,10 +880,24 @@ shared_ptr<engine::Result> DuckDBPyConnection::ExecuteInternal(engine::Prepared 
 		DUCKDB_PY_ASSERT_GIL_HELD();
 		nb::gil_scoped_release release;
 		unique_lock<std::recursive_mutex> lock(py_connection_lock);
-		// One claim from submission to the end of the run, so no other call finds the statement pending
-		auto claim = session.Claim();
-		res = SubmitAndDrive(statements, parameters_given, true,
-		                     [&]() { return session.SubmitClaimed(prep, named_values, engine::Format::Chunks()); });
+		// Dropping the statement waits for the context lock, so once the call is done with it, it is dropped here,
+		// where the GIL is released already, rather than by its destructor, which would give up the GIL once more
+		try {
+			{
+				// One claim from submission to the end of the run, so no other call finds the statement pending
+				auto claim = session.Claim();
+				res = SubmitAndDrive(statements, parameters_given, true, [&]() {
+					return session.SubmitClaimed(prep, named_values, engine::Format::Chunks());
+				});
+			}
+			if (last) {
+				auto dropped = std::move(prep);
+			}
+		} catch (...) {
+			// The error ends the call
+			auto dropped = std::move(prep);
+			throw;
+		}
 	}
 	return res;
 }
