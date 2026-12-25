@@ -96,6 +96,14 @@ public:
 	mutex &TypeParseLock() {
 		return type_parse_lock;
 	}
+	//! Whether the context has no transaction open. False until a transaction ends after this state was made, since
+	//! one may have begun before, unless the state was made for a new context. Read without the context lock: only the
+	//! claim's holder can begin one.
+	bool BetweenTransactions() const {
+		return between_transactions;
+	}
+	//! For a context no other thread can use yet, whose transaction can be read without the context lock
+	static shared_ptr<ConnectionState> GetForNewContext(ClientContext &context);
 	//! Set when the Python connection lets go of the context, with the GIL held; read with it held, so a reader that
 	//! finds it unset knows the connection keeps its own reference to the context until the reader lets go of the GIL
 	void MarkClosed() {
@@ -105,11 +113,17 @@ public:
 		return closed.load(std::memory_order_acquire);
 	}
 
+	void TransactionBegin(MetaTransaction &transaction, ClientContext &context) override;
+	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override;
+	void TransactionRollback(MetaTransaction &transaction, ClientContext &context) override;
+
 private:
 	friend class ConnectionClaim;
 
 	atomic<bool> admitted_during_exit {false};
 	atomic<bool> busy {false};
+	//! Written by the engine under the context lock
+	atomic<bool> between_transactions {false};
 	atomic<bool> closed {false};
 	mutex lock;
 	mutex type_parse_lock;

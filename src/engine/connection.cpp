@@ -89,6 +89,24 @@ ConnectionClaim::~ConnectionClaim() {
 	state.busy = false;
 }
 
+shared_ptr<ConnectionState> ConnectionState::GetForNewContext(ClientContext &context) {
+	auto state = Get(context);
+	state->between_transactions = !context.transaction.HasActiveTransaction();
+	return state;
+}
+
+void ConnectionState::TransactionBegin(MetaTransaction &, ClientContext &) {
+	between_transactions = false;
+}
+
+void ConnectionState::TransactionCommit(MetaTransaction &, ClientContext &) {
+	between_transactions = true;
+}
+
+void ConnectionState::TransactionRollback(MetaTransaction &, ClientContext &) {
+	between_transactions = true;
+}
+
 void ConnectionState::ThrowIfInsideCallback(const ClientContext &context) {
 	if (CallbackScope::Inside(context)) {
 		throw ResourceInUseException(CALLBACK_ERROR);

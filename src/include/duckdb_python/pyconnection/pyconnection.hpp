@@ -203,7 +203,7 @@ public:
 		database = con.database;
 	}
 	void SetConnection(unique_ptr<Connection> con) {
-		state = con ? engine::ConnectionState::Get(*con->context) : nullptr;
+		state = con ? engine::ConnectionState::GetForNewContext(*con->context) : nullptr;
 		// Held, so reading the catalog version costs an atomic load and no lookup
 		sources = con ? engine::SourceRegistry::Get(*con->context) : nullptr;
 		connection = std::move(con);

@@ -7,7 +7,15 @@
 #include "duckdb_python/python_conversion.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/common/vector.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/valid_checker.hpp"
+#include "duckdb/main/extension_callback_manager.hpp"
+#include "duckdb/parser/expression/type_expression.hpp"
+#include "duckdb/parser/parser.hpp"
 
 namespace duckdb {
 
@@ -426,12 +434,95 @@ LogicalType DuckDBPyType::ParseTypeName(ClientContext &context, const string &na
 	return type;
 }
 
+// Whether a parsed type expression binds the same without the catalog: no schema or catalog names a type, and every
+// parameter is a literal or such a type
+static bool BindsWithoutCatalog(const ParsedExpression &expr) {
+	if (expr.GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
+		return true;
+	}
+	if (expr.GetExpressionType() != ExpressionType::TYPE) {
+		return false;
+	}
+	auto &type_expr = expr.Cast<TypeExpression>();
+	if (!type_expr.GetCatalog().empty() || !type_expr.GetSchema().empty()) {
+		return false;
+	}
+	for (auto &child : type_expr.GetChildren()) {
+		if (!BindsWithoutCatalog(*child)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// Parses a name as the context's parser does and binds it as the built-in types bind without a context, which is what
+// the catalog gives for them, since no user type can take a built-in type's name. False for anything else, which the
+// catalog then parses or refuses: a user or extension type, a qualified name, a collation (only the catalog can check
+// it), a parser extension or a CONNECT-ed catalog, a name that does not parse, an invalidated database. Needs the
+// connection's claim, since only a statement on the connection changes the parser settings read here.
+static bool TryParseBuiltinTypeName(ClientContext &context, const string &name, LogicalType &result) {
+	if (StringUtil::Lower(name) == "null") {
+		return false;
+	}
+	try {
+		if (ValidChecker::IsInvalidated(DatabaseInstance::GetDatabase(context)) || context.IsConnected() ||
+		    DBConfig::GetConfig(context).GetCallbackManager().HasParserExtensions() ||
+		    Settings::Get<AllowParserOverrideExtensionSetting>(context) != AllowParserOverride::DEFAULT_OVERRIDE) {
+			return false;
+		}
+		auto unbound = Parser(context).ParseColumnList("dummy " + name).GetColumn(LogicalIndex(0)).Type();
+		auto needs_catalog = [](const LogicalType &type) {
+			return type.id() == LogicalTypeId::UNBOUND && !BindsWithoutCatalog(*UnboundType::GetTypeExpression(type));
+		};
+		if (TypeVisitor::Contains(unbound, needs_catalog)) {
+			return false;
+		}
+		auto type = TypeVisitor::VisitReplace(unbound, [](const LogicalType &type) {
+			return type.id() == LogicalTypeId::UNBOUND ? UnboundType::TryDefaultBind(type) : type;
+		});
+		auto unresolved = [](const LogicalType &type) {
+			return type.id() == LogicalTypeId::UNBOUND || type.id() == LogicalTypeId::INVALID ||
+			       (type.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(type).empty());
+		};
+		if (TypeVisitor::Contains(type, unresolved)) {
+			return false;
+		}
+		result = std::move(type);
+		return true;
+	} catch (std::exception &) {
+		// The catalog's parse gives the error, or the type
+		return false;
+	}
+}
+
 LogicalType DuckDBPyType::ParseTypeName(DuckDBPyConnection &connection, const string &name) {
-	// The claim below refuses a busy connection, after any other parse on it is done; code running inside a query on
-	// the connection is refused before it could wait for a parse
-	auto context = connection.con.GetConnectionWhileBusy().context;
-	engine::ConnectionState::ThrowIfInsideCallback(*context);
-	auto state = engine::ConnectionState::Get(*context);
+	shared_ptr<ClientContext> context;
+	shared_ptr<engine::ConnectionState> state;
+	{
+		// The parse without the context lock runs no Python and waits for nothing, so it keeps the GIL throughout and
+		// a close() on another thread cannot drop the context under it
+		// The claim below refuses a busy connection, after any other parse on it is done; code running inside a query
+		// on the connection is refused before it could wait for a parse
+		auto &client = *connection.con.GetConnectionWhileBusy().context;
+		engine::ConnectionState::ThrowIfInsideCallback(client);
+		state = engine::ConnectionState::Get(client);
+		// Between transactions, a built-in type parses the same without one, so without the context lock, and the
+		// parse keeps the GIL. Inside a transaction the catalog's parse checks it, as it refuses an aborted one.
+		// Nothing here waits: a lock or claim taken elsewhere sends the parse down the path below, which waits for it.
+		unique_lock<mutex> parses(state->TypeParseLock(), std::try_to_lock);
+		if (parses.owns_lock()) {
+			unique_ptr<engine::ConnectionClaim> claim;
+			try {
+				claim = make_uniq<engine::ConnectionClaim>(*state, client);
+			} catch (ResourceInUseException &) {
+			}
+			LogicalType type;
+			if (claim && state->BetweenTransactions() && TryParseBuiltinTypeName(client, name, type)) {
+				return type;
+			}
+		}
+		context = connection.con.GetConnectionWhileBusy().context;
+	}
 	// Waiting for the context lock attached would hold up a thread that holds it while it waits to take the GIL for a
 	// replacement scan or a UDF. The claim keeps the parse out of another thread's running statement, whose engine
 	// threads can end the transaction the parse runs in when it is a COMMIT, and refuses while another call or a
