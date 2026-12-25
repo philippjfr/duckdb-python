@@ -149,8 +149,9 @@ public:
 		}
 	}
 
+	//! Lock free, so a caller that holds another lock can ask without the connection's Section
 	bool ConnectionIsClosed() const {
-		return connection == nullptr;
+		return closed.load(std::memory_order_acquire);
 	}
 	//! The client state of the open connection
 	engine::ConnectionState &GetState() {
@@ -207,9 +208,11 @@ public:
 		// Held, so reading the catalog version costs an atomic load and no lookup
 		sources = con ? engine::SourceRegistry::Get(*con->context) : nullptr;
 		connection = std::move(con);
+		closed.store(connection == nullptr, std::memory_order_release);
 	}
-	//! What the guard owned, taken out in one step with the GIL held, so a call reading the guard under the GIL sees
-	//! either all of it or a closed connection; the caller destroys it, which can take long, without the GIL
+	//! What the guard owned, taken out in one step with the GIL held, or without one under the connection's Section, so
+	//! a call reading the guard the same way sees either all of it or a closed connection; the caller destroys it,
+	//! which can take long, without the GIL
 	struct Released {
 		unique_ptr<Connection> connection;
 		shared_ptr<engine::ConnectionState> state;
@@ -225,6 +228,7 @@ public:
 		}
 	};
 	Released Release() {
+		closed.store(true, std::memory_order_release);
 		if (state) {
 			state->MarkClosed();
 		}
@@ -253,6 +257,8 @@ private:
 	shared_ptr<engine::ConnectionState> state;
 	shared_ptr<engine::SourceRegistry> sources;
 	std::unique_ptr<DbapiResult> result;
+	//! Whether connection is null, kept beside it for ConnectionIsClosed
+	std::atomic<bool> closed {true};
 };
 
 struct DuckDBPyConnection : public std::enable_shared_from_this<DuckDBPyConnection> {
@@ -267,11 +273,37 @@ private:
 		void ClearCursors();
 
 	private:
+		//! Held only for the list itself, never while a cursor is closed or destroyed
 		mutex lock;
 		vector<std::weak_ptr<DuckDBPyConnection>> cursors;
 	};
 
+#ifdef NB_FREE_THREADED
+	//! The object whose critical section is the connection's Section
+	PyObjectHolder section_object {nb::dict()};
+#endif
+
 public:
+	//! Stands in for the GIL around this connection's own members when the interpreter runs without one: the guard
+	//! con, object_store, registered_functions, the register() bookkeeping and the sources it owns. It is a critical
+	//! section, so like the GIL it is let go whenever the thread releases the GIL or blocks, and taken back with it;
+	//! code that reads and changes those members only while it holds the GIL, as this file is written, keeps every
+	//! guarantee it had. Every method that touches them holds one for its whole call, and so does every caller that
+	//! reads another connection's guard. Re-entering it on the same thread is allowed. A no-op with the GIL.
+	class Section {
+	public:
+#ifdef NB_FREE_THREADED
+		explicit Section(const DuckDBPyConnection &connection) : guard(connection.section_object.obj) {
+		}
+
+	private:
+		nb::ft_object_guard guard;
+#else
+		explicit Section(const DuckDBPyConnection &) {
+		}
+#endif
+	};
+
 	//! What a call does about other calls on the connection mutex
 	enum class IfHeld : uint8_t {
 		//! Waits for the mutex, with the GIL released: the holder may be inside a native call that needs the GIL back

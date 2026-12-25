@@ -104,8 +104,9 @@ public:
 	}
 	//! For a context no other thread can use yet, whose transaction can be read without the context lock
 	static shared_ptr<ConnectionState> GetForNewContext(ClientContext &context);
-	//! Set when the Python connection lets go of the context, with the GIL held; read with it held, so a reader that
-	//! finds it unset knows the connection keeps its own reference to the context until the reader lets go of the GIL
+	//! Set when the Python connection lets go of the context, under its Section or, with the GIL, with the GIL held;
+	//! read under the same, so a reader that finds it unset knows the connection keeps its own reference to the
+	//! context until the reader lets go of the Section or the GIL
 	void MarkClosed() {
 		closed.store(true, std::memory_order_release);
 	}
@@ -254,9 +255,9 @@ public:
 	//! A connection closed on another thread can leave this the last reference to its context, and dropping that waits
 	//! for the context lock, so the context of a closed connection is dropped without the GIL, as close() drops it.
 	//! Whether the connection is closed is asked rather than the reference count, which close() can lower between the
-	//! check and the drop. The answer holds because a Session is dropped either while its thread holds the GIL, which
-	//! close() needs to let go of the context, or while another reference the caller holds outlives it, as the
-	//! appender's does.
+	//! check and the drop. The answer holds because a Session is dropped either while its thread holds the
+	//! connection's Section (with the GIL, the GIL), which close() needs to let go of the context, or while another
+	//! reference the caller holds outlives it, as the appender's does.
 	~Session();
 
 public:

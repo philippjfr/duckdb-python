@@ -119,6 +119,29 @@ class TestDBAPICursor:
         with pytest.raises(duckdb.ConnectionException):
             cursor.execute("select [1,2,3,4]")
 
+    def test_close_refused_by_a_busy_cursor_closes_the_cursors_when_retried(self):
+        con = duckdb.connect(":memory:")
+        busy = con.cursor()
+        other = con.cursor()
+        refusals = []
+
+        def closes_the_connection(x):
+            try:
+                con.close()
+            except duckdb.Error as error:
+                refusals.append(error)
+            return x
+
+        busy.create_function("closes_the_connection", closes_the_connection, ["BIGINT"], "BIGINT")
+        assert busy.execute("SELECT closes_the_connection(42)").fetchall() == [(42,)]
+        assert len(refusals) == 1
+        assert "cannot use that query's connection" in str(refusals[0])
+
+        con.close()
+        for cursor in (busy, other):
+            with pytest.raises(duckdb.ConnectionException):
+                cursor.execute("SELECT 1")
+
     def test_cursor_relapi_chaining(self):
         """Cursor should stay alive while a relation derived from it exists (GH #315)."""
         con = duckdb.connect(":memory:")

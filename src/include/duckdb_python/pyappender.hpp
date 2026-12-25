@@ -85,12 +85,14 @@ private:
 		//! The last reference to a closed connection's context or database can be this one, and dropping it waits for
 		//! the context lock, so a closed connection's are dropped without the GIL, as close() drops them. Otherwise
 		//! the GIL is kept, since giving it up on every appender call lets any other Python thread take it for a
-		//! switch interval. Whether the connection is closed is asked with the GIL held, which close() needs to let
-		//! go of both, so an open one keeps its own references until the drop is done; the reference counts would
-		//! not do, since close() can lower them between the check and the drop.
+		//! switch interval. Whether the connection is closed is asked under its Section (with the GIL, with the GIL
+		//! held), which close() needs to let go of both, so an open one keeps its own references until the drop is
+		//! done; the reference counts would not do, since close() can lower them between the check and the drop.
 		~Held();
 	};
 	Held Hold() const;
+	//! What Hold returns, for a factory before the appender exists; refuses a busy connection
+	static Held HoldOpen(DuckDBPyConnection &connection);
 	static Value Convert(ClientContext &context, const nb::handle &object, const LogicalType &type);
 	void AppendSequence(ClientContext &context, const nb::handle &row, idx_t count);
 	void Stage(const vector<Value> &row);

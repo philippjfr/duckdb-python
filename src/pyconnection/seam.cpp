@@ -162,6 +162,7 @@ static unique_ptr<SQLStatement> ParseOneStatement(const engine::Session &session
 
 //! How many statements a text holds, as the parser that runs them splits it
 static idx_t StatementCount(DuckDBPyConnection &self, const string &sql) {
+	DuckDBPyConnection::Section section(self);
 	auto session = OpenSession(self);
 	DUCKDB_PY_ASSERT_GIL_HELD();
 	nb::gil_scoped_release release;
@@ -690,6 +691,7 @@ static void OwnSourcesInView(SQLStatement &statement, shared_ptr<DependencyItem>
 
 static void CreateView(DuckDBPyConnection &self, const nb::object &name, const string &sql, bool temporary,
                        bool replace, const nb::list &sources) {
+	DuckDBPyConnection::Section section(self);
 	auto qualified = NameFromParts(name);
 	auto session = OpenSession(self);
 	DUCKDB_PY_ASSERT_GIL_HELD();
@@ -710,6 +712,7 @@ static void CreateView(DuckDBPyConnection &self, const nb::object &name, const s
 
 static nb::tuple Bind(DuckDBPyConnection &self, const nb::object &sql, bool capture, bool with_type, bool with_writes,
                       const nb::object &values) {
+	DuckDBPyConnection::Section section(self);
 	auto session = OpenSession(self);
 	StatementSignature signature;
 	engine::ResolvedTables tables;
@@ -780,6 +783,7 @@ static nb::tuple Bind(DuckDBPyConnection &self, const nb::object &sql, bool capt
 
 static std::shared_ptr<DuckDBPyResult> Submit(DuckDBPyConnection &self, const string &sql, const nb::object &values,
                                               const string &format_name, idx_t batch_size) {
+	DuckDBPyConnection::Section section(self);
 	bool retain = true;
 	engine::Format format = engine::Format::Chunks();
 	if (format_name == "arrow" || format_name == "stream") {
@@ -826,6 +830,7 @@ static bool ReadOnce(const nb::handle &obj) {
 
 std::shared_ptr<SourceHandle> DuckDBPySeam::RegisterSource(DuckDBPyConnection &self, const nb::object &obj,
                                                            const string &subject, vector<LogicalType> declared_types) {
+	DuckDBPyConnection::Section section(self);
 	// The session owns the context for the call: classifying and adapting the object runs Python, which can hand
 	// the GIL to a thread that closes the connection
 	engine::Session session(OpenConnection(self).context);
@@ -860,11 +865,13 @@ std::shared_ptr<SourceHandle> DuckDBPySeam::RegisterSource(DuckDBPyConnection &s
 
 static std::shared_ptr<SourceHandle> RegisterSourceMethod(DuckDBPyConnection &self, const nb::object &obj,
                                                           const std::optional<string> &name) {
+	DuckDBPyConnection::Section section(self);
 	return DuckDBPySeam::RegisterSource(self, obj, name ? *name : string());
 }
 
 static void OwnSources(DuckDBPyConnection &self, const string &name,
                        const vector<std::shared_ptr<SourceHandle>> &handles) {
+	DuckDBPyConnection::Section section(self);
 	OpenConnection(self);
 	// The replaced handles are moved out first: dropping one can run a finalizer that writes this map
 	auto replaced = std::move(self.owned_sources[name]);
@@ -872,7 +879,8 @@ static void OwnSources(DuckDBPyConnection &self, const string &name,
 }
 
 static idx_t CatalogVersion(DuckDBPyConnection &self) {
-	// Read without the claim and without a lock, since a relation asks before every bind
+	// Read without the claim and without a lock beyond the Section, since a relation asks before every bind
+	DuckDBPyConnection::Section section(self);
 	if (self.con.ConnectionIsClosed()) {
 		throw ConnectionException("Connection has already been closed");
 	}
@@ -880,6 +888,7 @@ static idx_t CatalogVersion(DuckDBPyConnection &self) {
 }
 
 static string TableKind(DuckDBPyConnection &self, const nb::object &name) {
+	DuckDBPyConnection::Section section(self);
 	auto qualified = NameFromParts(name);
 	// The session owns the context, so a close() on another thread cannot free it under this call
 	auto session = OpenSession(self);
@@ -904,6 +913,7 @@ static string TableKind(DuckDBPyConnection &self, const nb::object &name) {
 }
 
 vector<std::pair<string, LogicalType>> DuckDBPySeam::InsertableColumns(DuckDBPyConnection &self, const string &name) {
+	DuckDBPyConnection::Section section(self);
 	auto session = OpenSession(self);
 	auto &context = session.Context();
 	DUCKDB_PY_ASSERT_GIL_HELD();
@@ -930,6 +940,7 @@ vector<std::pair<string, LogicalType>> DuckDBPySeam::InsertableColumns(DuckDBPyC
 
 //! Mirrors Binder::BindSchemaOrCatalog: a lone qualifier is a database's name when one has it, a schema otherwise
 static string NameScope(DuckDBPyConnection &self, const string &name) {
+	DuckDBPyConnection::Section section(self);
 	// The session owns the context, as in TableKind
 	auto session = OpenSession(self);
 	auto &context = session.Context();
@@ -970,6 +981,7 @@ static LogicalType ParameterType(const Value &value) {
 //! the engine's VALUES list gives it, the max type across its rows, and the columns named col0, col1 as VALUES names
 //! them
 static std::shared_ptr<SourceHandle> RegisterValues(DuckDBPyConnection &self, const nb::sequence &rows) {
+	DuckDBPyConnection::Section section(self);
 	auto session = OpenSession(self);
 	auto &context = session.Context();
 	vector<vector<Value>> converted;
@@ -1028,6 +1040,7 @@ static std::shared_ptr<SourceHandle> RegisterValues(DuckDBPyConnection &self, co
 }
 
 static std::shared_ptr<SourceHandle> RegisterCollection(DuckDBPyConnection &self, DuckDBPyResult &result) {
+	DuckDBPyConnection::Section section(self);
 	// The session owns the context across the take, which is the longest call of the seam
 	auto session = OpenSession(self);
 	auto &context = session.Context();
@@ -1056,6 +1069,7 @@ static std::shared_ptr<SourceHandle> RegisterCollection(DuckDBPyConnection &self
 
 static std::shared_ptr<SourceHandle> RegisterMap(DuckDBPyConnection &self, const nb::callable &function,
                                                  const nb::object &schema, const string &input_sql) {
+	DuckDBPyConnection::Section section(self);
 	auto session = OpenSession(self);
 	auto subquery = make_uniq<SubqueryExpression>();
 	{
@@ -1076,6 +1090,7 @@ static std::shared_ptr<SourceHandle> RegisterMap(DuckDBPyConnection &self, const
 }
 
 static std::shared_ptr<SourceHandle> RegisterFilelike(DuckDBPyConnection &self, const nb::object &obj) {
+	DuckDBPyConnection::Section section(self);
 	if (nb::isinstance<nb::list>(obj)) {
 		throw InvalidInputException("_register_filelike takes one file-like object, not a list");
 	}
@@ -1199,6 +1214,7 @@ static nb::object PyArrowSchema(const vector<string> &names_p, const nb::list &t
 	}
 	auto owner = connection.is_none() ? DuckDBPyConnection::DefaultConnection()
 	                                  : nb::cast<std::shared_ptr<DuckDBPyConnection>>(connection);
+	DuckDBPyConnection::Section section(*owner);
 	// The session owns the context, as in TableKind
 	auto session = OpenSession(*owner);
 	auto &context = session.Context();
@@ -1442,6 +1458,7 @@ void DuckDBPySeam::Initialize(nb::module_ &m) {
 //! written afterwards, so this only refuses: a parameter marker, which no verb's text can be given a value for, and
 //! anything past the shape. The number of items the text holds.
 static idx_t CheckText(DuckDBPyConnection &self, const string &text, const string &shape) {
+	DuckDBPyConnection::Section section(self);
 	string prefix;
 	if (shape == "expressions") {
 		prefix = "SELECT ";
@@ -1516,6 +1533,7 @@ void DuckDBPySeam::InitializeConnectionMethods(nb::class_<DuckDBPyConnection> &m
 	m.def(
 	    "_prepare_script",
 	    [](DuckDBPyConnection &self, const nb::object &sql, const nb::object &values, bool with_statement) {
+		    DuckDBPyConnection::Section section(self);
 		    OpenConnection(self);
 		    return self.PrepareScript(sql, values, with_statement);
 	    },
