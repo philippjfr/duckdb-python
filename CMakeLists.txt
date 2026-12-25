@@ -206,6 +206,23 @@ if(DUCKDB_PY_ASAN)
   target_link_options(_duckdb_dependencies INTERFACE -fsanitize=address)
 endif()
 
+# Optional ThreadSanitizer instrumentation of the binding objects and nanobind,
+# for free-threaded Pythons. Load it into an interpreter built
+# --with-thread-sanitizer, or TSAN reports CPython's own synchronisation as
+# races. Instrument the engine too (-DENABLE_THREAD_SANITIZER=ON): its task
+# queue hands work to its threads through atomics TSAN only sees in instrumented
+# code, so with the engine left out, data a bind writes and a worker reads is
+# reported. OFF by default; enable with -DDUCKDB_PY_TSAN=ON.
+option(DUCKDB_PY_TSAN
+       "Instrument the Python binding objects with ThreadSanitizer" OFF)
+if(DUCKDB_PY_TSAN)
+  target_compile_options(_duckdb_dependencies
+                         INTERFACE -fsanitize=thread -fno-omit-frame-pointer -g)
+  target_link_options(_duckdb_dependencies INTERFACE -fsanitize=thread)
+  target_compile_options(${DUCKDB_PY_NANOBIND}
+                         PRIVATE -fsanitize=thread -fno-omit-frame-pointer -g)
+endif()
+
 # ────────────────────────────────────────────
 # Descend into the real DuckDB‑Python sources
 # ────────────────────────────────────────────
