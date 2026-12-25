@@ -12,7 +12,7 @@ This is the **production** duckdb-python client, the `duckdb` package on PyPI. I
 - **Build backend**: `duckdb_packaging.build_backend`, a wrapper around scikit-build-core
 - **Supported Python**: 3.11, 3.12, 3.13, 3.14, 3.15
 - **Wheels**: starting with v2.0 (branch `v2.0-cyanoptera`) each platform ships one version-specific wheel for 3.11 and one stable ABI wheel tagged `cp312-abi3` that serves 3.12 through 3.15 and later releases. See "Stable ABI" below.
-- **Free-threaded Python**: not supported. CI builds and tests no free-threaded interpreter, and no wheel is shipped for one. A separate prototype client based on DuckDB's C API targets free-threading and multi-interpreter support.
+- **Free-threaded Python**: on 3.14t the module builds in nanobind's free-threaded mode and declares that it runs without the GIL; see "Free-threaded builds" below. CI does not build or test a free-threaded interpreter yet, and no wheel is shipped for one. 3.13t is untested.
 
 ### Branches and binding libraries
 
@@ -133,7 +133,7 @@ uv sync --no-build-isolation -v --reinstall -p 3.11
 uv sync --no-build-isolation -v --reinstall -p 3.14
 ```
 
-Supported: `3.11`, `3.12`, `3.13`, `3.14`, `3.15`. Do **not** use free-threaded variants (`3.13t`, `3.14t`, `3.15t`): the build falls back to a version-specific nanobind on them, but the client does not support them.
+Supported: `3.11`, `3.12`, `3.13`, `3.14`, `3.15`. A free-threaded `3.14t` builds a version-specific module in nanobind's free-threaded mode (there is no stable ABI for it); see "Free-threaded builds". `3.13t` and `3.15t` are untested.
 
 ### Build configuration reference
 
@@ -296,12 +296,13 @@ touches the GIL against all five.
    `PyUtil::GilReleaseIfHeld` and the explicit `nb::gil_scoped_release` scopes are the mechanism; `ConnectionLockGuard`
    releases the GIL while it waits for the connection mutex. Debug builds assert this at the engine wait points with
    `DUCKDB_PY_ASSERT_GIL_RELEASED()`. No Python thread waits for a connection's context lock while it holds the GIL,
-   not even under a claim: a thread closing a pending result holds that lock while the result's tasks wait for the GIL.
-   That covers destructors on every path, exception unwinding included: `engine::Result` (a pending or streaming
-   query), `engine::Prepared` (its statement), and `engine::Session` and the appender's `Held` when they are the last
-   owner of a closed connection's context. Those two ask whether the connection is closed, with the GIL held, never the
-   reference count, which `close()` on another thread can lower between the check and the drop. A call that keeps the
-   context across code that can close the connection (any Python code, any release) keeps it in a `Session`.
+   not even under a claim: a thread closing a pending result holds that lock while the result's tasks wait for the GIL,
+   and without the GIL a stop-the-world pause waits for every attached thread. That covers destructors on every path,
+   exception unwinding included: `engine::Result` (a pending or streaming query), `engine::Prepared` (its statement),
+   and `engine::Session` and the appender's `Held` when they are the last owner of a closed connection's context.
+   Those two ask whether the connection is closed, under its Section (or with the GIL held), never the reference
+   count, which `close()` on another thread can lower between the check and the drop. A call that keeps the context
+   across code that can close the connection (any Python code, any release) keeps it in a `Session`.
    Each release costs a GIL build about one switch interval whenever another Python thread is busy, so a call releases
    only where it waits: between transactions a built-in type name is parsed without the catalog, under the claim but
    without the context lock (`ConnectionState` learns of transactions from the engine's callbacks), and a wait goes
@@ -335,6 +336,26 @@ Known gaps: five destructors reach Python through nanobind's cleanup guard durin
 running result waits for every task of its query, so an engine worker stuck in a read no interrupt reaches holds
 up the exit until the read returns; before Python 3.13 a daemon thread woken after finalization aborts through the
 engine's frames (tests skip those cases on 3.12).
+
+## Free-threaded builds
+
+On a free-threaded interpreter (`NB_ABI` ends in `t`), CMake builds the module with `nanobind_add_module(...
+FREE_THREADED)`, which gives nanobind's own state its locks and declares `Py_mod_gil_not_used`. Nothing in the binding
+may use the GIL as a lock:
+
+- Module-wide lazy state (the import cache, the module state, the numpy statics, the interned names) is published with
+  atomics and short `nb::ft_mutex` sections that never run Python. A function-local static must not have an initialiser
+  that calls into Python: a thread waiting on its guard stays attached and holds up a stop-the-world pause.
+- A connection's own members are read and written under `DuckDBPyConnection::Section`, a critical section on an object
+  the connection owns. Every method that touches them, and every caller that reads another connection's guard, holds
+  one. CPython suspends it whenever the thread detaches or blocks, where the GIL used to change hands, so code written
+  against the GIL keeps its guarantees per connection. It compiles to nothing with the GIL.
+- Engine threads that call into Python share no binding state without a lock: `PythonObjectContainer::Push` locks, and
+  a positional read or write on a Python file object holds a critical section on that object across the seek.
+- `tests/fast/test_free_threading.py` runs each scenario in a fresh interpreter with 8 threads; on a free-threaded build
+  its children run with the GIL off and fail if an import turns it on. `-DDUCKDB_PY_TSAN=ON` instruments the binding
+  and nanobind for a TSAN-built free-threaded CPython; add `-DENABLE_THREAD_SANITIZER=ON` to instrument the engine,
+  whose task queue TSAN otherwise cannot see.
 
 ## Project structure
 
