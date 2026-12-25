@@ -310,7 +310,10 @@ touches the GIL against all five.
 3. **Python code called from inside a query may not reenter its connection.** Every statement takes a `ConnectionClaim`
    on the connection's `ConnectionState`; a claim attempt while one is held, or from inside a `CallbackScope`, is refused
    with "busy" instead of waiting on a lock the caller holds. Code that ends a result takes the claim first for the
-   same reason.
+   same reason. A statement holds its claim from submission until it has run, and every other call that does engine
+   work on the connection claims it too (type parses, `get_table_names()`, the profiling switches, `commit()`'s
+   check): BEGIN, COMMIT and ROLLBACK change the transaction on engine threads, so engine work another call started
+   on the connection in between would run in a transaction that is gone.
 4. **A Python error never leaves an engine task as a Python object.** Convert it under the GIL with `AsDuckDBError`
    (map, UDFs, the numpy scans, the Python file system do). The engine stores and formats errors later on any thread
    without the GIL; a `nb::python_error` there needs the GIL at a moment nobody can give it.

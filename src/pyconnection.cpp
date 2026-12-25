@@ -13,6 +13,7 @@
 #include "duckdb/main/db_instance_cache.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
@@ -441,8 +442,15 @@ nb::str DuckDBPyConnection::GetProfilingInformation(const string &format) {
 		    "Invalid ProfilerPrintFormat string: " + std::string(format) +
 		    ". Valid options are: query_tree, json, query_tree_optimizer, no_output, html, graphviz.");
 	}
-	auto &connection = con.GetConnection();
-	auto profiling_info = connection.GetProfilingInformation(format_enum);
+	string profiling_info;
+	{
+		// Claimed as in EnableProfiling, but with the GIL kept: the profiler takes its own lock, not the context lock,
+		// and no thread holds that one while it waits for the GIL. Nothing here runs Python or lets go of the GIL, so
+		// no close() can drop the context before the block ends.
+		auto &context = *con.GetConnection().context;
+		engine::ConnectionClaim claim(context);
+		profiling_info = QueryProfiler::Get(context).ToString(format_enum);
+	}
 	return nb::str(profiling_info.c_str(), profiling_info.size());
 }
 
@@ -452,18 +460,21 @@ void DuckDBPyConnection::EnableProfiling() {
 	auto session = EngineSession();
 	auto &context = session.Context();
 	// The context lock can be held by a bind on another thread that waits to attach for a replacement scan, so it
-	// is waited for detached
+	// is waited for detached. The claim keeps the call from running between the steps of another thread's query,
+	// and refuses as the busy check above does.
 	DUCKDB_PY_ASSERT_GIL_HELD();
 	nb::gil_scoped_release release;
+	engine::ConnectionClaim claim(context);
 	context.EnableProfiling();
 }
 
 void DuckDBPyConnection::DisableProfiling() {
-	// Owned by a session and waited for detached, as in EnableProfiling
+	// Owned by a session and claimed and waited for detached, as in EnableProfiling
 	auto session = EngineSession();
 	auto &context = session.Context();
 	DUCKDB_PY_ASSERT_GIL_HELD();
 	nb::gil_scoped_release release;
+	engine::ConnectionClaim claim(context);
 	context.DisableProfiling();
 }
 
@@ -1165,12 +1176,13 @@ nb::tuple DuckDBPyConnection::PrepareScript(const nb::object &query, const nb::o
 }
 
 unordered_set<string> DuckDBPyConnection::GetTableNames(const string &query, bool qualified) {
-	// Owned by a session and waited for detached, as in EnableProfiling; a replacement scan the bind runs attaches
-	// for itself
+	// Owned by a session and claimed and waited for detached, as in EnableProfiling; a replacement scan the bind runs
+	// attaches for itself
 	auto session = EngineSession();
 	auto &context = session.Context();
 	DUCKDB_PY_ASSERT_GIL_HELD();
 	nb::gil_scoped_release release;
+	engine::ConnectionClaim claim(context);
 	return context.GetTableNames(query, qualified);
 }
 
@@ -1227,7 +1239,13 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::Begin() {
 
 std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::Commit() {
 	auto &connection = con.GetConnection();
-	if (connection.context->transaction.IsAutoCommit()) {
+	bool auto_commit;
+	{
+		// Read under the claim, since another thread's query changes it
+		engine::ConnectionClaim claim(*connection.context);
+		auto_commit = connection.context->transaction.IsAutoCommit();
+	}
+	if (auto_commit) {
 		return shared_from_this();
 	}
 	ExecuteFromString("COMMIT");
@@ -1361,9 +1379,10 @@ void DuckDBPyConnection::InstallExtension(const string &extension, bool force_in
 	info.repo_is_alias = repository_string.empty() ? false : has_repository;
 	info.version = version_string;
 	info.load_type = force_install ? LoadType::FORCE_INSTALL : LoadType::INSTALL;
-	// Waited for detached, as in EnableProfiling, and the download needs no GIL either
+	// Claimed and waited for detached, as in EnableProfiling, and the download needs no GIL either
 	DUCKDB_PY_ASSERT_GIL_HELD();
 	nb::gil_scoped_release release;
+	engine::ConnectionClaim claim(context);
 	auto res = context.Query(std::move(install_statement), shared_ptr<ResultFormat>());
 	if (res->HasError()) {
 		res->ThrowError();

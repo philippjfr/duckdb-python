@@ -65,6 +65,8 @@ public:
 public:
 	//! Throws the refusal a claim would get, without claiming
 	void ThrowIfBusy(const ClientContext &context) const;
+	//! Throws the refusal a claim gets from code running inside a query on the context, without claiming
+	static void ThrowIfInsideCallback(const ClientContext &context);
 	//! The result of the DB-API's execute(). Only the DB-API can end it, so a refusal it causes says how.
 	void SetDbapiResult(const shared_ptr<Result> &result);
 	//! Throws the refusal naming the DB-API's unfinished result, when the error is the engine refusing work because
@@ -89,6 +91,11 @@ public:
 	bool Claimed() const {
 		return busy;
 	}
+	//! Taken without the GIL around a type name's parse and its claim, so parses on one connection, which callers
+	//! make implicitly on the default one, wait for each other instead of refusing each other as busy
+	mutex &TypeParseLock() {
+		return type_parse_lock;
+	}
 	//! Set when the Python connection lets go of the context, with the GIL held; read with it held, so a reader that
 	//! finds it unset knows the connection keeps its own reference to the context until the reader lets go of the GIL
 	void MarkClosed() {
@@ -105,6 +112,7 @@ private:
 	atomic<bool> busy {false};
 	atomic<bool> closed {false};
 	mutex lock;
+	mutex type_parse_lock;
 	weak_ptr<Result> dbapi_result;
 	//! Both belong to the thread binding the statement, so another thread's bind on the context does not see them
 	unique_ptr<ResolvedTables> resolving;

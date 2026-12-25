@@ -89,10 +89,14 @@ ConnectionClaim::~ConnectionClaim() {
 	state.busy = false;
 }
 
-void ConnectionState::ThrowIfBusy(const ClientContext &context) const {
+void ConnectionState::ThrowIfInsideCallback(const ClientContext &context) {
 	if (CallbackScope::Inside(context)) {
 		throw ResourceInUseException(CALLBACK_ERROR);
 	}
+}
+
+void ConnectionState::ThrowIfBusy(const ClientContext &context) const {
+	ThrowIfInsideCallback(context);
 	if (busy) {
 		ThrowBusy();
 	}

@@ -427,13 +427,21 @@ LogicalType DuckDBPyType::ParseTypeName(ClientContext &context, const string &na
 }
 
 LogicalType DuckDBPyType::ParseTypeName(DuckDBPyConnection &connection, const string &name) {
-	auto context = connection.con.GetConnection().context;
+	// The claim below refuses a busy connection, after any other parse on it is done; code running inside a query on
+	// the connection is refused before it could wait for a parse
+	auto context = connection.con.GetConnectionWhileBusy().context;
+	engine::ConnectionState::ThrowIfInsideCallback(*context);
+	auto state = engine::ConnectionState::Get(*context);
 	// Waiting for the context lock attached would hold up a thread that holds it while it waits to take the GIL for a
-	// replacement scan or a UDF
+	// replacement scan or a UDF. The claim keeps the parse out of another thread's running statement, whose engine
+	// threads can end the transaction the parse runs in when it is a COMMIT, and refuses while another call or a
+	// query's own callback holds the connection.
 	PyUtil::GilReleaseIfHeld release;
 	// Moved here so it is dropped detached on every path, since a close() on another thread can leave it the context's
 	// last reference, and dropping that waits for the context lock
 	auto held = std::move(context);
+	lock_guard<mutex> parses(state->TypeParseLock());
+	engine::ConnectionClaim claim(*state, *held);
 	return ParseTypeName(*held, name);
 }
 

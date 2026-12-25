@@ -477,6 +477,7 @@ struct DropTable {
 	~DropTable() {
 		try {
 			PyUtil::GilReleaseIfHeld release;
+			engine::ConnectionClaim claim(*connection.context);
 			connection.Query("DROP TABLE IF EXISTS temp.main." + table);
 		} catch (...) {
 		}
@@ -608,6 +609,7 @@ nb::list TranslatePredicateForTesting(DuckDBPyConnection &py_connection, const s
 	{
 		DUCKDB_PY_ASSERT_GIL_HELD();
 		nb::gil_scoped_release release;
+		engine::ConnectionClaim claim(context);
 		context.RunFunctionInTransaction(probe_plan);
 	}
 	return entries;
