@@ -13,6 +13,7 @@
 #include "duckdb/main/db_instance_cache.hpp"
 #include "duckdb/main/extension_helper.hpp"
 #include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
@@ -441,19 +442,40 @@ nb::str DuckDBPyConnection::GetProfilingInformation(const string &format) {
 		    "Invalid ProfilerPrintFormat string: " + std::string(format) +
 		    ". Valid options are: query_tree, json, query_tree_optimizer, no_output, html, graphviz.");
 	}
-	auto &connection = con.GetConnection();
-	auto profiling_info = connection.GetProfilingInformation(format_enum);
+	string profiling_info;
+	{
+		// Claimed as in EnableProfiling, but with the GIL kept: the profiler takes its own lock, not the context lock,
+		// and no thread holds that one while it waits for the GIL. Nothing here runs Python or lets go of the GIL, so
+		// no close() can drop the context before the block ends.
+		auto &context = *con.GetConnection().context;
+		engine::ConnectionClaim claim(context);
+		profiling_info = QueryProfiler::Get(context).ToString(format_enum);
+	}
 	return nb::str(profiling_info.c_str(), profiling_info.size());
 }
 
 void DuckDBPyConnection::EnableProfiling() {
-	auto &connection = con.GetConnection();
-	connection.EnableProfiling();
+	// The session owns the context for the call, as in RegisterSourceView, and drops it detached if a close() on
+	// another thread made it the last owner
+	auto session = EngineSession();
+	auto &context = session.Context();
+	// The context lock can be held by a bind on another thread that waits to attach for a replacement scan, so it
+	// is waited for detached. The claim keeps the call from running between the steps of another thread's query,
+	// and refuses as the busy check above does.
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	nb::gil_scoped_release release;
+	engine::ConnectionClaim claim(context);
+	context.EnableProfiling();
 }
 
 void DuckDBPyConnection::DisableProfiling() {
-	auto &connection = con.GetConnection();
-	connection.DisableProfiling();
+	// Owned by a session and claimed and waited for detached, as in EnableProfiling
+	auto session = EngineSession();
+	auto &context = session.Context();
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	nb::gil_scoped_release release;
+	engine::ConnectionClaim claim(context);
+	context.DisableProfiling();
 }
 
 nb::list DuckDBPyConnection::ExtractStatements(const string &query) {
@@ -471,14 +493,14 @@ bool DuckDBPyConnection::FileSystemIsRegistered(const string &name) {
 }
 
 std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::UnregisterUDF(const string &name) {
-	auto entry = registered_functions.find(name);
-	if (entry == registered_functions.end()) {
+	// Held from here on, as close() takes it too: the check below releases the GIL while it uses the context. The
+	// function is looked up only once it is held, since another call can register or remove one while this waits.
+	ConnectionLockGuard conn_lock(*this);
+	if (registered_functions.find(name) == registered_functions.end()) {
 		// Not registered or already unregistered
 		throw InvalidInputException("No function by the name of '%s' was found in the list of registered functions",
 		                            name);
 	}
-	// Held from here on, as close() takes it too: the check below releases the GIL while it uses the context
-	ConnectionLockGuard conn_lock(*this);
 
 	auto &connection = con.GetConnection();
 	auto &context = *connection.context;
@@ -486,18 +508,23 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::UnregisterUDF(const stri
 	engine::ConnectionClaim claim(context);
 	engine::VerifyNoOpenResult(context);
 
-	context.RunFunctionInTransaction([&]() {
-		// create function
-		auto &catalog = Catalog::GetCatalog(context, SYSTEM_CATALOG);
-		DropInfo info;
-		info.type = CatalogType::SCALAR_FUNCTION_ENTRY;
-		info.SetName(Identifier(name));
-		info.allow_drop_internal = true;
-		info.cascade = false;
-		info.if_not_found = OnEntryNotFound::THROW_EXCEPTION;
-		catalog.DropEntry(context, info);
-	});
-	registered_functions.erase(entry);
+	{
+		// Waited for detached, as in EnableProfiling; dropping the entry runs no Python, since the function's own
+		// reference to the callable lives in registered_functions
+		DUCKDB_PY_ASSERT_GIL_HELD();
+		nb::gil_scoped_release release;
+		context.RunFunctionInTransaction([&]() {
+			auto &catalog = Catalog::GetCatalog(context, SYSTEM_CATALOG);
+			DropInfo info;
+			info.type = CatalogType::SCALAR_FUNCTION_ENTRY;
+			info.SetName(Identifier(name));
+			info.allow_drop_internal = true;
+			info.cascade = false;
+			info.if_not_found = OnEntryNotFound::THROW_EXCEPTION;
+			catalog.DropEntry(context, info);
+		});
+	}
+	registered_functions.erase(name);
 
 	return shared_from_this();
 }
@@ -525,6 +552,9 @@ DuckDBPyConnection::RegisterScalarUDF(const string &name, const nb::callable &ud
 	engine::VerifyNoOpenResult(context);
 
 	if (context.transaction.HasActiveTransaction()) {
+		// Waited for detached, as in EnableProfiling
+		DUCKDB_PY_ASSERT_GIL_HELD();
+		nb::gil_scoped_release release;
 		context.CancelTransaction();
 	}
 	if (registered_functions.find(name) != registered_functions.end()) {
@@ -533,8 +563,13 @@ DuckDBPyConnection::RegisterScalarUDF(const string &name, const nb::callable &ud
 		                              name);
 	}
 	CreateScalarFunctionInfo info(scalar_function);
-
-	context.RegisterFunction(info);
+	{
+		// Waited for detached, as in EnableProfiling. The function holds the callable as a raw pointer, so copying it
+		// into the catalog runs no Python.
+		DUCKDB_PY_ASSERT_GIL_HELD();
+		nb::gil_scoped_release release;
+		context.RegisterFunction(info);
+	}
 
 	auto dependency = make_uniq<ExternalDependency>();
 	dependency->AddDependency("function", PythonDependencyItem::Create(udf));
@@ -680,10 +715,12 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::ExecuteMany(const nb::ob
 	if (last_statement) {
 		auto prep = PrepareQuery(std::move(last_statement));
 
-		// Execute once for every set of parameters that are provided
-		for (auto parameters : outer_list) {
-			auto params = nb::borrow<nb::object>(parameters);
-			query_result = ExecuteInternal(prep, std::move(params), statements);
+		// Execute once for every set of parameters that are provided. The list is this call's own copy, so the last
+		// set is known up front.
+		auto count = outer_list.size();
+		for (size_t index = 0; index < count; index++) {
+			auto params = nb::borrow<nb::object>(outer_list[index]);
+			query_result = ExecuteInternal(prep, std::move(params), statements, index + 1 == count);
 			auto changed_rows = query_result->ChangedRows();
 			if (changed_rows >= 0) {
 				total_changed_rows = (total_changed_rows < 0 ? 0 : total_changed_rows) + changed_rows;
@@ -823,7 +860,7 @@ engine::Prepared DuckDBPyConnection::PrepareQuery(unique_ptr<SQLStatement> state
 }
 
 shared_ptr<engine::Result> DuckDBPyConnection::ExecuteInternal(engine::Prepared &prep, nb::object params,
-                                                               engine::StatementGroup &statements) {
+                                                               engine::StatementGroup &statements, bool last) {
 	if (params.is_none()) {
 		params = nb::list();
 	}
@@ -843,10 +880,24 @@ shared_ptr<engine::Result> DuckDBPyConnection::ExecuteInternal(engine::Prepared 
 		DUCKDB_PY_ASSERT_GIL_HELD();
 		nb::gil_scoped_release release;
 		unique_lock<std::recursive_mutex> lock(py_connection_lock);
-		// One claim from submission to the end of the run, so no other call finds the statement pending
-		auto claim = session.Claim();
-		res = SubmitAndDrive(statements, parameters_given, true,
-		                     [&]() { return session.SubmitClaimed(prep, named_values, engine::Format::Chunks()); });
+		// Dropping the statement waits for the context lock, so once the call is done with it, it is dropped here,
+		// where the GIL is released already, rather than by its destructor, which would give up the GIL once more
+		try {
+			{
+				// One claim from submission to the end of the run, so no other call finds the statement pending
+				auto claim = session.Claim();
+				res = SubmitAndDrive(statements, parameters_given, true, [&]() {
+					return session.SubmitClaimed(prep, named_values, engine::Format::Chunks());
+				});
+			}
+			if (last) {
+				auto dropped = std::move(prep);
+			}
+		} catch (...) {
+			// The error ends the call
+			auto dropped = std::move(prep);
+			throw;
+		}
 	}
 	return res;
 }
@@ -1080,8 +1131,9 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::RegisterDeclared(const s
 
 std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::RegisterArrowSource(const string &name,
                                                                             const nb::object &source) {
-	auto &client = *con.GetConnection().context;
-	auto handle = DuckDBPySeam::RegisterTableRef(client, CreatePythonArrowScanRef(source, name), name);
+	// The session owns the context for the call: building the scan runs Python, which can close the connection
+	auto session = EngineSession();
+	auto handle = DuckDBPySeam::RegisterTableRef(session.Context(), CreatePythonArrowScanRef(source, name), name);
 	RegisterSourceView(name, *handle);
 	return shared_from_this();
 }
@@ -1140,8 +1192,14 @@ nb::tuple DuckDBPyConnection::PrepareScript(const nb::object &query, const nb::o
 }
 
 unordered_set<string> DuckDBPyConnection::GetTableNames(const string &query, bool qualified) {
-	auto &connection = con.GetConnection();
-	return connection.GetTableNames(query, qualified);
+	// Owned by a session and claimed and waited for detached, as in EnableProfiling; a replacement scan the bind runs
+	// attaches for itself
+	auto session = EngineSession();
+	auto &context = session.Context();
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	nb::gil_scoped_release release;
+	engine::ConnectionClaim claim(context);
+	return context.GetTableNames(query, qualified);
 }
 
 std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::UnregisterPythonObject(const string &name) {
@@ -1197,7 +1255,13 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::Begin() {
 
 std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::Commit() {
 	auto &connection = con.GetConnection();
-	if (connection.context->transaction.IsAutoCommit()) {
+	bool auto_commit;
+	{
+		// Read under the claim, since another thread's query changes it
+		engine::ConnectionClaim claim(*connection.context);
+		auto_commit = connection.context->transaction.IsAutoCommit();
+	}
+	if (auto_commit) {
 		return shared_from_this();
 	}
 	ExecuteFromString("COMMIT");
@@ -1291,7 +1355,10 @@ double DuckDBPyConnection::QueryProgress() {
 
 void DuckDBPyConnection::InstallExtension(const string &extension, bool force_install, const nb::object &repository,
                                           const nb::object &repository_url, const nb::object &version) {
-	auto &connection = con.GetConnection();
+	// Owned by a session, as in EnableProfiling: converting the arguments below runs Python, which can close the
+	// connection
+	auto session = EngineSession();
+	auto &context = session.Context();
 
 	auto install_statement = make_uniq<LoadStatement>();
 	install_statement->info = make_uniq<LoadInfo>();
@@ -1328,7 +1395,11 @@ void DuckDBPyConnection::InstallExtension(const string &extension, bool force_in
 	info.repo_is_alias = repository_string.empty() ? false : has_repository;
 	info.version = version_string;
 	info.load_type = force_install ? LoadType::FORCE_INSTALL : LoadType::INSTALL;
-	auto res = connection.Query(std::move(install_statement));
+	// Claimed and waited for detached, as in EnableProfiling, and the download needs no GIL either
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	nb::gil_scoped_release release;
+	engine::ConnectionClaim claim(context);
+	auto res = context.Query(std::move(install_statement), shared_ptr<ResultFormat>());
 	if (res->HasError()) {
 		res->ThrowError();
 	}
@@ -1342,6 +1413,9 @@ void DuckDBPyConnection::LoadExtension(const string &extension) {
 	engine::ConnectionClaim claim(*connection.context);
 	engine::VerifyNoOpenResult(*connection.context);
 	const ExtensionLoadOptions extension_opts = {extension};
+	// Waited for detached, as in EnableProfiling; loading runs no Python
+	DUCKDB_PY_ASSERT_GIL_HELD();
+	nb::gil_scoped_release release;
 	ExtensionHelper::LoadExternalExtension(*connection.context, extension_opts);
 }
 

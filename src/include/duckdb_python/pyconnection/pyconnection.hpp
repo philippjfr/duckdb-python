@@ -203,7 +203,7 @@ public:
 		database = con.database;
 	}
 	void SetConnection(unique_ptr<Connection> con) {
-		state = con ? engine::ConnectionState::Get(*con->context) : nullptr;
+		state = con ? engine::ConnectionState::GetForNewContext(*con->context) : nullptr;
 		// Held, so reading the catalog version costs an atomic load and no lookup
 		sources = con ? engine::SourceRegistry::Get(*con->context) : nullptr;
 		connection = std::move(con);
@@ -225,6 +225,9 @@ public:
 		}
 	};
 	Released Release() {
+		if (state) {
+			state->MarkClosed();
+		}
 		Released released;
 		released.connection = std::move(connection);
 		released.state = std::move(state);
@@ -414,8 +417,9 @@ public:
 	std::shared_ptr<DuckDBPyConnection> ExecuteMany(const nb::object &query, nb::object params = nb::list());
 
 	engine::Prepared PrepareQuery(unique_ptr<SQLStatement> statement);
+	//! With last, or on an error, the statement is dropped while the GIL is released for the run
 	shared_ptr<engine::Result> ExecuteInternal(engine::Prepared &prep, nb::object params,
-	                                           engine::StatementGroup &statements);
+	                                           engine::StatementGroup &statements, bool last);
 	engine::Session EngineSession();
 
 	std::shared_ptr<DuckDBPyConnection> Execute(const nb::object &query, nb::object params = nb::list());

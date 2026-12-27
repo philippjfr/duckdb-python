@@ -124,9 +124,9 @@ private:
 	void EndWithCurrentError();
 	std::unique_ptr<NumpyResultConversion> InitializeNumpyConversion(bool pandas = false);
 
-	template <typename T>
-	T RunWithArrowSchema(const std::function<T(const ArrowSchema &)> &fun, bool dedup_col_names);
-	duckdb::pyarrow::Table ConvertToArrowTable(const ArrowSchema &schema);
+	//! Takes the arrays with the GIL released; schema, when given, is built in the same release
+	vector<unique_ptr<ArrowArrayWrapper>> TakeArrowArrays(const vector<string> *schema_names, ArrowSchema *schema);
+	duckdb::pyarrow::Table ConvertToArrowTable(const ArrowSchema &schema, vector<unique_ptr<ArrowArrayWrapper>> arrays);
 	duckdb::pyarrow::RecordBatchReader ImportRecordBatchReader(ArrowSchema *prebuilt, idx_t rows_per_batch);
 	//! The stream's private data owns the result, and its callbacks run without the GIL.
 	//! prebuilt, when given, becomes the stream's schema; otherwise the result's own is copied

@@ -90,7 +90,7 @@ std::unique_ptr<DuckDBPyType> DuckDBPyConnection::StringType(const string &colla
 }
 
 std::unique_ptr<DuckDBPyType> DuckDBPyConnection::Type(const string &type_str) {
-	return make_uniq<DuckDBPyType>(DuckDBPyType::ParseTypeName(*con.GetConnection().context, type_str));
+	return make_uniq<DuckDBPyType>(DuckDBPyType::ParseTypeName(*this, type_str));
 }
 
 } // namespace duckdb

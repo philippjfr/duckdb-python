@@ -444,6 +444,8 @@ struct PredicateProbe : public TableFunctionInfo {
 
 void CaptureOfferedPredicates(ClientContext &context, LogicalGet &get, optional_ptr<const FunctionData>,
                               vector<unique_ptr<Expression>> &filters) {
+	// The probe plans detached, as every wait for the context lock is, and takes the GIL back here
+	nb::gil_scoped_acquire gil;
 	engine::CallbackScope callback(context);
 	auto &probe = get.function.function_info->Cast<PredicateProbe>();
 	auto &column_ids = get.GetColumnIds();
@@ -474,6 +476,8 @@ struct DropTable {
 
 	~DropTable() {
 		try {
+			PyUtil::GilReleaseIfHeld release;
+			engine::ConnectionClaim claim(*connection.context);
 			connection.Query("DROP TABLE IF EXISTS temp.main." + table);
 		} catch (...) {
 		}
@@ -602,7 +606,12 @@ nb::list TranslatePredicateForTesting(DuckDBPyConnection &py_connection, const s
 		Optimizer optimizer(*planner.binder, context);
 		optimizer.Optimize(std::move(planner.plan));
 	};
-	context.RunFunctionInTransaction(probe_plan);
+	{
+		DUCKDB_PY_ASSERT_GIL_HELD();
+		nb::gil_scoped_release release;
+		engine::ConnectionClaim claim(context);
+		context.RunFunctionInTransaction(probe_plan);
+	}
 	return entries;
 }
 

@@ -470,3 +470,103 @@ class TestConvertingATypeOperand:
         fields = {RaisingName(RuntimeError): int}
         assert (INTEGER == fields) is False  # noqa: SIM300
         assert (INTEGER != fields) is True  # noqa: SIM300
+
+
+class TestParsingATypeName:
+    """A built-in type's name is parsed without the catalog; everything else still goes through it."""
+
+    def test_a_built_in_name_wins_over_a_user_type_of_that_name_on_the_search_path(self):
+        con = duckdb.connect()
+        con.execute("CREATE SCHEMA s")
+        con.execute("CREATE TYPE s.integer AS VARCHAR")
+        con.execute("SET search_path = 's,main'")
+        assert con.type("INTEGER") == INTEGER
+        assert con.sql("SELECT 1::INTEGER AS a").types == [INTEGER]
+        assert con.type("s.integer") == VARCHAR
+        assert str(con.type("STRUCT(a s.integer)")) == "STRUCT(a VARCHAR)"
+
+    def test_field_names_follow_the_identifier_case_setting(self):
+        con = duckdb.connect()
+        assert str(con.type("STRUCT(Ab INTEGER)")) == "STRUCT(Ab INTEGER)"
+        con.execute("SET preserve_identifier_case = false")
+        assert str(con.type("STRUCT(Ab INTEGER)")) == "STRUCT(ab INTEGER)"
+        assert str(con.type('STRUCT("Ab" INTEGER)')) == "STRUCT(Ab INTEGER)"
+        assert str(duckdb.sqltype("UNION(Xy INTEGER)", connection=con)) == "UNION(xy INTEGER)"
+
+    def test_a_collation_is_checked_against_the_catalog(self):
+        con = duckdb.connect()
+        assert con.type("VARCHAR COLLATE NOCASE") == VARCHAR
+        with pytest.raises(duckdb.CatalogException, match="Collation with name bogus does not exist"):
+            con.type("VARCHAR COLLATE bogus")
+
+    def test_user_types_and_types_built_from_them_resolve(self):
+        con = duckdb.connect()
+        con.execute("CREATE TYPE mood AS ENUM ('happy', 'sad')")
+        assert str(con.type("mood")) == "ENUM('happy', 'sad')"
+        assert str(con.type("STRUCT(m mood)")) == "STRUCT(m ENUM('happy', 'sad'))"
+        assert str(con.type("main.mood[]")) == "ENUM('happy', 'sad')[]"
+        with pytest.raises(duckdb.CatalogException, match="Type with name INTEGR does not exist"):
+            con.type("INTEGR")
+
+    @pytest.mark.parametrize(
+        ("name", "error"),
+        [
+            ("DECIMAL(2, 3)", "DECIMAL type scale cannot be greater than width"),
+            ("ENUM('a', 'a')", "duplicate value a"),
+            ("INTEGER[0]", "ARRAY type size must be at least 1"),
+            ("STRUCT(a INTEGER, a INTEGER)", "Duplicate named type parameter"),
+            ("int; DROP TABLE t", "can not be converted to a DuckDB Type"),
+        ],
+    )
+    def test_a_bad_built_in_type_raises_the_catalog_s_error(self, name, error):
+        con = duckdb.connect()
+        con.execute("CREATE TABLE t (a INTEGER)")
+        with pytest.raises(duckdb.Error, match=error):
+            con.type(name)
+        assert con.sql("SELECT count(*) FROM t").fetchall() == [(0,)]
+
+    @pytest.mark.parametrize("max_decimal_width", [None, 60])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "DECIMAL(10, 2)",
+            "NUMERIC(50, 1)",
+            "DEC(61, 1)",
+            "DECIMAL(1000001, 2)",
+            "STRUCT(a DECIMAL(1000001, 2))",
+            "VARCHAR(5)",
+            "INTEGER[3]",
+            "ENUM('a', 'b')",
+            "TIMESTAMP(3)",
+            "BIT(4)",
+            "GEOMETRY('OGC:CRS84')",
+        ],
+    )
+    def test_a_type_with_literal_parameters_parses_as_in_a_transaction(self, name, max_decimal_width):
+        # Between transactions a built-in type name can be parsed without the catalog; inside one the catalog parses
+        # it. Type constructors that take literals can read the connection's settings, so both must agree.
+        con = duckdb.connect()
+        if max_decimal_width is not None:
+            con.execute(f"SET max_decimal_width = {max_decimal_width}")
+
+        def parse():
+            try:
+                return str(con.type(name))
+            except duckdb.Error as error:
+                return f"{type(error).__name__}: {error}"
+
+        between = parse()
+        con.execute("BEGIN")
+        inside = parse()
+        con.execute("ROLLBACK")
+        assert between == inside
+
+    def test_a_type_name_is_refused_in_an_aborted_transaction(self):
+        con = duckdb.connect()
+        con.execute("BEGIN")
+        with pytest.raises(duckdb.Error):
+            con.execute("SELECT error('fails')")
+        with pytest.raises(duckdb.TransactionException, match="Current transaction is aborted"):
+            con.type("INTEGER")
+        con.execute("ROLLBACK")
+        assert con.type("INTEGER") == INTEGER

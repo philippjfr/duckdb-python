@@ -1204,8 +1204,16 @@ def read_heavy():
 def bind_light_on_the_default_connection():
     global default_binds
     while time.monotonic() < stop:
-        duckdb.sql("SELECT * FROM light")
-        default_binds += 1
+        try:
+            duckdb.sql("SELECT * FROM light")
+        except duckdb.ResourceInUseException:
+            # Resolving a cell's type name claims the default connection for the parse, so a bind that starts then is
+            # refused as busy, as any call on a connection another thread is using is
+            pass
+        else:
+            default_binds += 1
+        # Paced, so the loop does not take a core from the tests running beside this one for the whole window
+        time.sleep(0.001)
 
 
 threads = [threading.Thread(target=read_heavy), threading.Thread(target=bind_light_on_the_default_connection)]

@@ -134,7 +134,16 @@ Result::~Result() {
 		live.results.erase(this);
 	}
 	try {
-		Close();
+		if (state == State::PENDING || state == State::STREAMING) {
+			// The last owner can let go of a query that still runs on a thread holding the GIL, for example while an
+			// exception unwinds out of a call. Ending it waits for the context lock, which a bind on another thread
+			// can hold while it waits to take the GIL for a replacement scan or a UDF, so it is ended without the GIL
+			// as an explicit close is
+			PyUtil::GilReleaseIfHeld release;
+			Close();
+		} else {
+			Close();
+		}
 	} catch (...) { // NOLINT: a destructor must not throw
 	}
 }
@@ -451,6 +460,9 @@ void Result::CopyArrowSchema(ArrowSchema &out) const {
 }
 
 void Result::BuildArrowSchema(const vector<string> &schema_names, ArrowSchema &out) const {
+	// The transaction waits for the context lock, which a bind on another thread can hold while it waits to take the
+	// GIL for a replacement scan or a UDF
+	PyUtil::GilReleaseIfHeld release;
 	ConnectionClaim claim(*connection_state, *TryGetContext());
 	BuildArrowSchemaClaimed(schema_names, out);
 }
