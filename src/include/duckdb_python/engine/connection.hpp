@@ -249,8 +249,9 @@ public:
 	explicit Session(shared_ptr<ClientContext> context);
 	Session(const Session &) = default;
 	Session(Session &&) = default;
-	Session &operator=(const Session &) = default;
-	Session &operator=(Session &&) = default;
+	//! Not assignable: assigning would drop the old context without the care the destructor takes
+	Session &operator=(const Session &) = delete;
+	Session &operator=(Session &&) = delete;
 	//! A connection closed on another thread can leave this the last reference to its context, and dropping that waits
 	//! for the context lock, so the context of a closed connection is dropped without the GIL, as close() drops it.
 	//! Whether the connection is closed is asked rather than the reference count, which close() can lower between the
