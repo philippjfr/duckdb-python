@@ -344,8 +344,11 @@ FREE_THREADED)`, which gives nanobind's own state its locks and declares `Py_mod
 may use the GIL as a lock:
 
 - Module-wide lazy state (the import cache, the module state, the numpy statics, the interned names) is published with
-  atomics and short `nb::ft_mutex` sections that never run Python. A function-local static must not have an initialiser
-  that calls into Python: a thread waiting on its guard stays attached and holds up a stop-the-world pause.
+  atomics and short `nb::ft_mutex` sections that run no Python, with one exception: `EnsureNumpyCApi()` runs numpy's
+  `import_array` under its mutex, since that writes numpy's global `PyArray_API` table. A thread waiting on an
+  `nb::ft_mutex` detaches, so a stop-the-world pause during the import still proceeds. A function-local static must
+  not have an initialiser that calls into Python: a thread waiting on its guard stays attached and holds up a
+  stop-the-world pause.
 - A connection's own members are read and written under `DuckDBPyConnection::Section`, a critical section on an object
   the connection owns. Every method that touches them, and every caller that reads another connection's guard, holds
   one. CPython suspends it whenever the thread detaches or blocks, where the GIL used to change hands, so code written
