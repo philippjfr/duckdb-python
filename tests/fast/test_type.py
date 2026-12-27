@@ -511,10 +511,10 @@ class TestParsingATypeName:
     @pytest.mark.parametrize(
         ("name", "error"),
         [
-            ("DECIMAL(39, 2)", "DECIMAL type width must be between 1 and 38"),
+            ("DECIMAL(2, 3)", "DECIMAL type scale cannot be greater than width"),
             ("ENUM('a', 'a')", "duplicate value a"),
             ("INTEGER[0]", "ARRAY type size must be at least 1"),
-            ("STRUCT(a INTEGER, a INTEGER)", "Duplicate type parameter a"),
+            ("STRUCT(a INTEGER, a INTEGER)", "Duplicate named type parameter"),
             ("int; DROP TABLE t", "can not be converted to a DuckDB Type"),
         ],
     )
@@ -524,6 +524,42 @@ class TestParsingATypeName:
         with pytest.raises(duckdb.Error, match=error):
             con.type(name)
         assert con.sql("SELECT count(*) FROM t").fetchall() == [(0,)]
+
+    @pytest.mark.parametrize("max_decimal_width", [None, 60])
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "DECIMAL(10, 2)",
+            "NUMERIC(50, 1)",
+            "DEC(61, 1)",
+            "DECIMAL(1000001, 2)",
+            "STRUCT(a DECIMAL(1000001, 2))",
+            "VARCHAR(5)",
+            "INTEGER[3]",
+            "ENUM('a', 'b')",
+            "TIMESTAMP(3)",
+            "BIT(4)",
+            "GEOMETRY('OGC:CRS84')",
+        ],
+    )
+    def test_a_type_with_literal_parameters_parses_as_in_a_transaction(self, name, max_decimal_width):
+        # Between transactions a built-in type name can be parsed without the catalog; inside one the catalog parses
+        # it. Type constructors that take literals can read the connection's settings, so both must agree.
+        con = duckdb.connect()
+        if max_decimal_width is not None:
+            con.execute(f"SET max_decimal_width = {max_decimal_width}")
+
+        def parse():
+            try:
+                return str(con.type(name))
+            except duckdb.Error as error:
+                return f"{type(error).__name__}: {error}"
+
+        between = parse()
+        con.execute("BEGIN")
+        inside = parse()
+        con.execute("ROLLBACK")
+        assert between == inside
 
     def test_a_type_name_is_refused_in_an_aborted_transaction(self):
         con = duckdb.connect()

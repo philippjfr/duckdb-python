@@ -511,14 +511,14 @@ bool DuckDBPyConnection::FileSystemIsRegistered(const string &name) {
 
 std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::UnregisterUDF(const string &name) {
 	Section section(*this);
-	auto entry = registered_functions.find(name);
-	if (entry == registered_functions.end()) {
+	// Held from here on, as close() takes it too: the check below releases the GIL while it uses the context. The
+	// function is looked up only once it is held, since another call can register or remove one while this waits.
+	ConnectionLockGuard conn_lock(*this);
+	if (registered_functions.find(name) == registered_functions.end()) {
 		// Not registered or already unregistered
 		throw InvalidInputException("No function by the name of '%s' was found in the list of registered functions",
 		                            name);
 	}
-	// Held from here on, as close() takes it too: the check below releases the GIL while it uses the context
-	ConnectionLockGuard conn_lock(*this);
 
 	auto &connection = con.GetConnection();
 	auto &context = *connection.context;
@@ -542,7 +542,7 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::UnregisterUDF(const stri
 			catalog.DropEntry(context, info);
 		});
 	}
-	registered_functions.erase(entry);
+	registered_functions.erase(name);
 
 	return shared_from_this();
 }

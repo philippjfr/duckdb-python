@@ -1129,10 +1129,12 @@ static string ResultToBox(DuckDBPyResult &result, const std::optional<idx_t> &ma
 	// Owned for the duration: a result only borrows its context, which a close() would free. The GIL is held
 	// throughout, as the relation's own box rendering was before the move, because rendering casts values and a cast
 	// can run Python; the claim is taken under the GIL, which deadlocks nothing since a claim refuses instead of
-	// waiting. The rows are already in the client, so no engine task runs here.
-	auto context = use->TryGetContext();
-	engine::ConnectionClaim claim(*context);
-	ClientBoxRendererContext box_context(*context);
+	// waiting. The rows are already in the client, so no engine task runs here. Held in a Session, since a close()
+	// on another thread while a cast runs Python can leave this the context's last owner.
+	engine::Session session(use->TryGetContext());
+	auto &context = session.Context();
+	engine::ConnectionClaim claim(context);
+	ClientBoxRendererContext box_context(context);
 	return use->ToBox(box_context, config);
 }
 

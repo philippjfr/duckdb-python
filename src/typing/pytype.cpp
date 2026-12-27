@@ -8,6 +8,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/common/type_visitor.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
@@ -435,11 +436,10 @@ LogicalType DuckDBPyType::ParseTypeName(ClientContext &context, const string &na
 }
 
 // Whether a parsed type expression binds the same without the catalog: no schema or catalog names a type, and every
-// parameter is a literal or such a type
+// parameter is such a type. A type's constructor that takes literals can read the connection's settings (a DECIMAL
+// width limit, a collation, a coordinate system), which a bind without a context does not see, so the only literals
+// allowed are a DECIMAL's width and scale; the width limit is checked on the bound type.
 static bool BindsWithoutCatalog(const ParsedExpression &expr) {
-	if (expr.GetExpressionType() == ExpressionType::VALUE_CONSTANT) {
-		return true;
-	}
 	if (expr.GetExpressionType() != ExpressionType::TYPE) {
 		return false;
 	}
@@ -447,8 +447,10 @@ static bool BindsWithoutCatalog(const ParsedExpression &expr) {
 	if (!type_expr.GetCatalog().empty() || !type_expr.GetSchema().empty()) {
 		return false;
 	}
+	auto name = StringUtil::Lower(type_expr.GetTypeName().GetIdentifierName());
+	auto decimal = name == "decimal" || name == "dec" || name == "numeric";
 	for (auto &child : type_expr.GetChildren()) {
-		if (!BindsWithoutCatalog(*child)) {
+		if (child->GetExpressionType() == ExpressionType::VALUE_CONSTANT ? !decimal : !BindsWithoutCatalog(*child)) {
 			return false;
 		}
 	}
@@ -457,8 +459,9 @@ static bool BindsWithoutCatalog(const ParsedExpression &expr) {
 
 // Parses a name as the context's parser does and binds it as the built-in types bind without a context, which is what
 // the catalog gives for them, since no user type can take a built-in type's name. False for anything else, which the
-// catalog then parses or refuses: a user or extension type, a qualified name, a collation (only the catalog can check
-// it), a parser extension or a CONNECT-ed catalog, a name that does not parse, an invalidated database. Needs the
+// catalog then parses or refuses: a user or extension type, a qualified name, a literal parameter other than a
+// DECIMAL's within the connection's width limit, a parser extension or a CONNECT-ed catalog, a name that does not
+// parse, an invalidated database. Needs the
 // connection's claim, since only a statement on the connection changes the parser settings read here.
 static bool TryParseBuiltinTypeName(ClientContext &context, const string &name, LogicalType &result) {
 	if (StringUtil::Lower(name) == "null") {
@@ -480,9 +483,11 @@ static bool TryParseBuiltinTypeName(ClientContext &context, const string &name, 
 		auto type = TypeVisitor::VisitReplace(unbound, [](const LogicalType &type) {
 			return type.id() == LogicalTypeId::UNBOUND ? UnboundType::TryDefaultBind(type) : type;
 		});
-		auto unresolved = [](const LogicalType &type) {
+		auto decimal_width_limit = DecimalWidthLimit::FromSetting(context).width;
+		auto unresolved = [&](const LogicalType &type) {
 			return type.id() == LogicalTypeId::UNBOUND || type.id() == LogicalTypeId::INVALID ||
-			       (type.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(type).empty());
+			       (type.id() == LogicalTypeId::VARCHAR && !StringType::GetCollation(type).empty()) ||
+			       (type.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(type) > decimal_width_limit);
 		};
 		if (TypeVisitor::Contains(type, unresolved)) {
 			return false;
