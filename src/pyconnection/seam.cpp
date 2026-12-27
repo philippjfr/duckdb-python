@@ -1132,6 +1132,17 @@ static string ResultToBox(DuckDBPyResult &result, const std::optional<idx_t> &ma
 	// waiting. The rows are already in the client, so no engine task runs here. Held in a Session, since a close()
 	// on another thread while a cast runs Python can leave this the context's last owner.
 	engine::Session session(use->TryGetContext());
+#ifdef NB_FREE_THREADED
+	// The Session's check for a closed connection holds only under the connection's Section, which a result has no
+	// connection to take, so without the GIL the context is dropped detached whatever the check says. Detaching
+	// costs nothing here, with no GIL to hand over.
+	struct DropDetached {
+		engine::Session &session;
+		~DropDetached() {
+			session.DropContextDetached();
+		}
+	} drop_detached {session};
+#endif
 	auto &context = session.Context();
 	engine::ConnectionClaim claim(context);
 	ClientBoxRendererContext box_context(context);

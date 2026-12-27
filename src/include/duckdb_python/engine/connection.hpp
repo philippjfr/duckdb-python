@@ -289,6 +289,9 @@ public:
 	//! Runs a statement to its end and drops its rows, its replacement scans answered from tables and nothing else
 	void Run(unique_ptr<SQLStatement> statement, const ResolvedTables &tables, const InterruptCheck &check);
 	ConnectionClaim Claim();
+	//! Drops the context now with the GIL released, for a holder that cannot ask whether the connection is closed
+	//! under its Section; nothing may use the Session afterwards
+	void DropContextDetached() noexcept;
 
 private:
 	shared_ptr<ClientContext> context;
