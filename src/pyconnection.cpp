@@ -1104,8 +1104,9 @@ std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::RegisterDeclared(const s
 
 std::shared_ptr<DuckDBPyConnection> DuckDBPyConnection::RegisterArrowSource(const string &name,
                                                                             const nb::object &source) {
-	auto &client = *con.GetConnection().context;
-	auto handle = DuckDBPySeam::RegisterTableRef(client, CreatePythonArrowScanRef(source, name), name);
+	// The session owns the context for the call: building the scan runs Python, which can close the connection
+	auto session = EngineSession();
+	auto handle = DuckDBPySeam::RegisterTableRef(session.Context(), CreatePythonArrowScanRef(source, name), name);
 	RegisterSourceView(name, *handle);
 	return shared_from_this();
 }

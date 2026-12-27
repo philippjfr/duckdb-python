@@ -826,7 +826,10 @@ static bool ReadOnce(const nb::handle &obj) {
 
 std::shared_ptr<SourceHandle> DuckDBPySeam::RegisterSource(DuckDBPyConnection &self, const nb::object &obj,
                                                            const string &subject, vector<LogicalType> declared_types) {
-	auto &context = *OpenConnection(self).context;
+	// The session owns the context for the call: classifying and adapting the object runs Python, which can hand
+	// the GIL to a thread that closes the connection
+	engine::Session session(OpenConnection(self).context);
+	auto &context = session.Context();
 	if (!self.source_identity) {
 		self.source_identity = std::make_shared<SourceIdentity>();
 	}
