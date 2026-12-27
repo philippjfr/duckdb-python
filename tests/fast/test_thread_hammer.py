@@ -33,6 +33,7 @@ DONE = "HAMMER DONE"
 
 SCENARIOS = [
     ("one_connection", ROUNDS),
+    ("close_while_held", ROUNDS),
 ]
 
 
@@ -58,16 +59,20 @@ class _Hammer:
     The threads meet at a barrier before each round. The first error a thread raises is kept and ends the run.
     """
 
-    def __init__(self, threads: int, rounds: int) -> None:
+    def __init__(self, threads: int, rounds: int, before_round=None) -> None:
         self.threads = threads
         self.rounds = rounds
         self.barrier = threading.Barrier(threads)
+        # Runs on one thread while all wait, before the round starts
+        self.before = threading.Barrier(threads, action=before_round) if before_round else None
         self.errors: list[str] = []
 
     def run(self, work) -> None:
         def body(index: int) -> None:
             try:
                 for round_index in range(self.rounds):
+                    if self.before is not None:
+                        self.before.wait()
                     self.barrier.wait()
                     work(index, round_index)
             except threading.BrokenBarrierError:
@@ -75,6 +80,8 @@ class _Hammer:
             except BaseException:
                 self.errors.append(f"thread {index}:\n{traceback.format_exc()}")
                 self.barrier.abort()
+                if self.before is not None:
+                    self.before.abort()
 
         workers = [threading.Thread(target=body, args=(index,)) for index in range(self.threads)]
         for worker in workers:
@@ -85,6 +92,16 @@ class _Hammer:
             raise AssertionError(self.errors[0])
 
 
+def _allowed(error: BaseException, *needles: str) -> bool:
+    import duckdb
+
+    if not isinstance(error, duckdb.Error):
+        return False
+    message = str(error)
+    return any(needle in message for needle in needles)
+
+
+CLOSED = ("closed", "Connection has already been closed", "No open result set")
 BUSY = ("busy with another call", "inside a query cannot use that query's connection")
 UNFINISHED = ("unfinished result from execute()",)
 
@@ -376,6 +393,77 @@ def one_connection(rounds: int, threads: int) -> None:
     if rounds >= 100:
         never = [call.__name__ for call in calls if not total[call.__name__]]
         assert not never, f"calls that never succeeded: {never}"
+
+
+def close_while_held(rounds: int, threads: int) -> None:
+    """A connection closed while other threads append to it through appenders and register data on it.
+
+    Each call that holds the connection's context when the close drops it is left its last owner, and has to destroy
+    the context without the GIL, as close() does. register() runs Python while it holds the context, which hands the
+    GIL to the closing thread.
+    """
+    import time
+
+    import duckdb
+    import pandas as pd
+
+    frame = pd.DataFrame({"a": range(10)})
+    base = duckdb.connect()
+    base.execute("CREATE TABLE t (a BIGINT)")
+    state = {}
+
+    def before_round() -> None:
+        # A connection of its own for each pair of threads: one closes it while the other uses it. The first pair's
+        # is a fresh database, which its close destroys; the others are cursors of one database, which are cheaper
+        # to make, so a round can hold more closes.
+        fresh = duckdb.connect()
+        fresh.execute("CREATE TABLE t (a BIGINT)")
+        state["cons"] = cons = [fresh] + [base.cursor() for _ in range(threads // 2 - 1)]
+        state["appenders"] = [con.appender("t") for con in cons]
+        state["calls"] = [0] * threads
+
+    def work(index: int, round_index: int) -> None:
+        pair = index // 2
+        if pair >= len(state["cons"]):
+            return
+        con = state["cons"][pair]
+        calls = state["calls"]
+        if index % 2 == 0:
+            # Closes once the other thread has made a call, so the close lands while it still makes them
+            while not calls[index + 1] and not hammer.errors:
+                # Gives up the GIL, which the other thread needs for its call
+                time.sleep(0.0001)
+            while True:
+                try:
+                    con.close()
+                except duckdb.Error as error:  # noqa: PERF203
+                    # Refused while the other thread's registration runs a statement on the connection; retried at
+                    # once, so the close lands as soon as the statement ends
+                    if not _allowed(error, *BUSY):
+                        raise
+                else:
+                    return
+        appender = state["appenders"][pair]
+        while not hammer.errors:
+            try:
+                # A registration holds the context in a session across its statements, an appender call in its hold
+                if calls[index] % 2:
+                    con.register("v", frame)
+                    con.unregister("v")
+                else:
+                    appender.append_row(index)
+            except duckdb.Error as error:
+                if _allowed(error, *CLOSED):
+                    return
+                if not _allowed(error, *BUSY):
+                    raise
+            calls[index] += 1
+
+    # Every wait of a closing thread above costs a switch interval
+    sys.setswitchinterval(0.0001)
+    hammer = _Hammer(threads, rounds, before_round)
+    hammer.run(work)
+    base.close()
 
 
 def _main(argv: list[str]) -> None:
