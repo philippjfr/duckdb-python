@@ -1,3 +1,7 @@
+import threading
+import time
+from collections.abc import Iterator
+
 import pytest
 
 import duckdb
@@ -33,6 +37,40 @@ class TestRemoveFunction:
 
         with pytest.raises(duckdb.CatalogException, match="Scalar Function with name func does not exist!"):
             con.sql("select func(42)")
+
+    def test_remove_while_waiting_for_the_connection(self):
+        # One thread holds the connection while executemany() reads its parameter sets; another asks to remove the
+        # function meanwhile and waits. The first removes it before letting go, so the waiting call must find it
+        # gone rather than act on what it saw before it waited.
+        con = duckdb.connect()
+        con.create_function("func", lambda x: x, [BIGINT], BIGINT)
+        holding = threading.Event()
+        outcome = {}
+
+        class ParameterSets:
+            def __len__(self) -> int:
+                return 1
+
+            def __iter__(self) -> Iterator[list[int]]:
+                holding.set()
+                # Lets the other thread reach its wait for the connection
+                time.sleep(0.2)
+                con.remove_function("func")
+                yield [1]
+
+        def remove():
+            holding.wait()
+            try:
+                con.remove_function("func")
+            except duckdb.Error as error:
+                outcome["error"] = error
+
+        thread = threading.Thread(target=remove)
+        thread.start()
+        con.executemany("SELECT ?", ParameterSets())
+        thread.join()
+        assert isinstance(outcome.get("error"), duckdb.InvalidInputException), outcome
+        assert "No function by the name of 'func'" in str(outcome["error"])
 
     def test_use_after_remove(self):
         def func(x: int) -> int:
