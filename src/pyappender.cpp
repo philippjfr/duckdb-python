@@ -643,6 +643,9 @@ void DuckDBPyAppender::Exit(const nb::handle &exc_type) {
 	if (!claim.Held()) {
 		return;
 	}
+	// The check and the hold under one Section, so a close() on another thread can't come between them and have
+	// Hold() raise over the exception that ended the block
+	DuckDBPyConnection::Section section(*connection);
 	if (connection->con.ConnectionIsClosed()) {
 		// Resetting the buffer reaches the buffer manager of a database that may be gone; destroying it does not
 		statement.reset();
