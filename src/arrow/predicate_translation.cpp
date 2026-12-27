@@ -534,6 +534,7 @@ nb::object TranslatePredicate(const Expression &predicate,
 
 nb::list TranslatePredicateForTesting(DuckDBPyConnection &py_connection, const string &predicate,
                                       const nb::object &columns, const nb::object &schema, const string &select) {
+	DuckDBPyConnection::Section section(py_connection);
 	DuckDBPyConnection::ConnectionLockGuard lock(py_connection);
 	auto &connection = py_connection.con.GetConnection();
 	auto &context = *connection.context;

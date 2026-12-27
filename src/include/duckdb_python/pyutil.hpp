@@ -18,6 +18,24 @@ class ClientContext;
 // lenient string coercion, immutable-tuple builder, GIL and collection predicates). Self-contained on
 // nanobind so the umbrella can include it; do not pull the umbrella back in here.
 struct PyUtil {
+	// dict[key] as a strong reference, or a null object when the key is missing. A borrowed one could be freed by
+	// another thread replacing the entry without the GIL.
+	static nb::object DictGet(nb::handle dict, nb::handle key) {
+#if PY_VERSION_HEX >= 0x030D0000 && (!defined(Py_LIMITED_API) || Py_LIMITED_API >= 0x030D0000)
+		PyObject *value;
+		if (PyDict_GetItemRef(dict.ptr(), key.ptr(), &value) < 0) {
+			throw nb::python_error();
+		}
+		return nb::steal(value);
+#else
+		auto value = PyDict_GetItemWithError(dict.ptr(), key.ptr());
+		if (!value && PyErr_Occurred()) {
+			throw nb::python_error();
+		}
+		return nb::borrow(value);
+#endif
+	}
+
 	// isinstance(obj, type) with a null-type guard: an un-imported optional module yields a null type handle,
 	// for which we return false. nanobind's isinstance(obj, type) would raise instead.
 	static bool IsInstance(nb::handle obj, nb::handle type) {

@@ -35,8 +35,10 @@ struct PandasScanFunctionData : public TableFunctionData {
 				pandas_bind_data.clear();
 			} else {
 				// Leaked on purpose: the Python references can no longer be dropped, and a static owner
-				// keeps a leak checker from reporting them
+				// keeps a leak checker from reporting them. Scans end on engine threads, several at once.
 				static auto *parked = new vector<vector<PandasColumnBindData>>();
+				static auto *parked_lock = new mutex();
+				lock_guard<mutex> parked_guard(*parked_lock);
 				parked->push_back(std::move(pandas_bind_data));
 			}
 		} catch (...) { // NOLINT

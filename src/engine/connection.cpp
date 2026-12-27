@@ -394,6 +394,11 @@ Prepared Session::Prepare(unique_ptr<SQLStatement> statement) {
 	return prepared;
 }
 
+void Session::DropContextDetached() noexcept {
+	PyUtil::GilReleaseIfHeld release;
+	context.reset();
+}
+
 ConnectionClaim Session::Claim() {
 	return ConnectionClaim(*state, *context);
 }

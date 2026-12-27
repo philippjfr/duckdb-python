@@ -237,13 +237,10 @@ static bool FromNumpyType(const nb::object &type, LogicalType &result) {
 	// is kept as its id, which describes every type a numpy scalar maps to; a kept DuckDBPyType would be reported
 	// as leaked at exit.
 	auto known = nb::borrow<nb::dict>(DuckDBPyConnection::NumpyScalarTypes());
-	auto cached = PyDict_GetItemWithError(known.ptr(), type.ptr());
+	auto cached = PyUtil::DictGet(known, type);
 	if (cached) {
-		result = LogicalType(static_cast<LogicalTypeId>(nb::cast<uint8_t>(nb::handle(cached))));
+		result = LogicalType(static_cast<LogicalTypeId>(nb::cast<uint8_t>(cached)));
 		return true;
-	}
-	if (PyErr_Occurred()) {
-		throw nb::python_error();
 	}
 	bool is_numpy_own = false;
 	if (!ReadNumpyScalarType(type, import_cache, result, is_numpy_own)) {
@@ -504,8 +501,9 @@ LogicalType DuckDBPyType::ParseTypeName(DuckDBPyConnection &connection, const st
 	shared_ptr<ClientContext> context;
 	shared_ptr<engine::ConnectionState> state;
 	{
-		// The parse without the context lock runs no Python and waits for nothing, so it keeps the GIL throughout and
-		// a close() on another thread cannot drop the context under it
+		// Held through the parse without the context lock, which runs no Python and waits for nothing, so a close()
+		// on another thread cannot drop the context under it
+		DuckDBPyConnection::Section section(connection);
 		// The claim below refuses a busy connection, after any other parse on it is done; code running inside a query
 		// on the connection is refused before it could wait for a parse
 		auto &client = *connection.con.GetConnectionWhileBusy().context;
@@ -529,9 +527,9 @@ LogicalType DuckDBPyType::ParseTypeName(DuckDBPyConnection &connection, const st
 		context = connection.con.GetConnectionWhileBusy().context;
 	}
 	// Waiting for the context lock attached would hold up a thread that holds it while it waits to take the GIL for a
-	// replacement scan or a UDF. The claim keeps the parse out of another thread's running statement, whose engine
-	// threads can end the transaction the parse runs in when it is a COMMIT, and refuses while another call or a
-	// query's own callback holds the connection.
+	// replacement scan or a UDF, or, without the GIL, a stop of the world. The claim keeps the parse out of another
+	// thread's running statement, whose engine threads can end the transaction the parse runs in when it is a COMMIT,
+	// and refuses while another call or a query's own callback holds the connection.
 	PyUtil::GilReleaseIfHeld release;
 	// Moved here so it is dropped detached on every path, since a close() on another thread can leave it the context's
 	// last reference, and dropping that waits for the context lock

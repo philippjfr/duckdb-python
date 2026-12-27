@@ -140,8 +140,10 @@ public:
 	}
 
 public:
-	//! The one owner of the Python file system's reference. Read and written with the GIL held, which is what
-	//! serialises the connections of a database here
+	//! Serialises the connections of a database here without the GIL; with it, a no-op and the GIL does. Held only
+	//! to check and set filesystem and to register it with the engine, never while Python code runs.
+	nb::ft_mutex lock;
+	//! The one owner of the Python file system's reference. Set once, under lock, and read with the GIL held.
 	unique_ptr<ModifiedMemoryFileSystem> filesystem;
 };
 

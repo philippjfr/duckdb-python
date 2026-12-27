@@ -11,6 +11,7 @@
 #include "duckdb_python/nb/casters.hpp"
 #include "duckdb.hpp"
 
+#include <atomic>
 #include <type_traits>
 
 namespace duckdb {
@@ -25,16 +26,25 @@ struct NumpyArrayProxy {
 	PyObject_HEAD char *data;
 };
 
-//! Borrowed handle to the `numpy.ndarray` type, fetched once under the GIL and intentionally leaked
-//! for process lifetime (numpy is never unloaded). Used to gate the data-pointer read: the façade
-//! may also wrap non-ndarray objects (e.g. a pandas Index) whose buffer pointer is never read; for
-//! those the read must be skipped so a foreign object is never reinterpreted as a numpy array.
+//! Borrowed handle to the `numpy.ndarray` type, fetched once and intentionally leaked for process
+//! lifetime (numpy is never unloaded). Used to gate the data-pointer read: the façade may also wrap
+//! non-ndarray objects (e.g. a pandas Index) whose buffer pointer is never read; for those the read
+//! must be skipped so a foreign object is never reinterpreted as a numpy array. Not a function-local
+//! static, whose guard a thread without the GIL would wait on while attached: threads that race
+//! here each fetch the type, the first one stored is kept.
 inline PyTypeObject *NumpyNdarrayType() {
-	static PyTypeObject *cached = []() -> PyTypeObject * {
-		nb::object ndarray = nb::module_::import_("numpy").attr("ndarray");
+	static std::atomic<PyTypeObject *> cached {nullptr};
+	auto type = cached.load(std::memory_order_acquire);
+	if (type) {
+		return type;
+	}
+	nb::object ndarray = nb::module_::import_("numpy").attr("ndarray");
+	PyTypeObject *stored = nullptr;
+	if (cached.compare_exchange_strong(stored, reinterpret_cast<PyTypeObject *>(ndarray.ptr()),
+	                                   std::memory_order_acq_rel)) {
 		return reinterpret_cast<PyTypeObject *>(ndarray.release().ptr());
-	}();
-	return cached;
+	}
+	return stored;
 }
 
 //! Allocate a 1-D numpy array of `count` elements with the given numpy dtype string (e.g. "int64",

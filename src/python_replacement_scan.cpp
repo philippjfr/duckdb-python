@@ -180,6 +180,7 @@ static shared_ptr<DatabaseInstance> RelationDatabase(const nb::object &relation)
 		return nullptr;
 	}
 	auto &connection = nb::cast<DuckDBPyConnection &>(owner);
+	DuckDBPyConnection::Section section(connection);
 	if (connection.con.ConnectionIsClosed()) {
 		return nullptr;
 	}

@@ -14,6 +14,7 @@
 
 #include "duckdb_python/numpy/numpy_array.hpp"
 
+#include <atomic>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -22,21 +23,32 @@ namespace numpy_internal {
 
 namespace {
 
-//! Lazy, guarded one-time init of the numpy C-API function pointer table. numpy is always
-//! already imported by the time we allocate a result array, so import_array should succeed;
-//! if it does not, the returned value is false and the caller raises. Runs exactly once
-//! (function-local static initializer, GIL held on the result path).
+//! Lazy one-time init of the numpy C-API function pointer table. numpy is always already
+//! imported by the time we allocate a result array, so import_array should succeed; if it does
+//! not, the returned value is false and the caller raises. Not a function-local static: without
+//! the GIL a thread waiting on a static's guard stays attached, and a stop-the-world pause while
+//! the import runs would wait for it forever. A thread waiting on an ft_mutex detaches instead.
 bool EnsureNumpyCApi() {
-	static bool ok = []() -> bool {
+	// 0 before the import ran, 1 when it succeeded, -1 when it failed
+	static std::atomic<int> state {0};
+	static nb::ft_mutex lock;
+	auto current = state.load(std::memory_order_acquire);
+	if (current != 0) {
+		return current > 0;
+	}
+	nb::ft_lock_guard guard(lock);
+	current = state.load(std::memory_order_relaxed);
+	if (current == 0) {
 		// import_array1(ret) expands to `return ret;` on failure, so wrap it in a lambda that
 		// returns int and surface success via the return value.
 		auto do_import = []() -> int {
 			import_array1(-1);
 			return 0;
 		};
-		return do_import() == 0;
-	}();
-	return ok;
+		current = do_import() == 0 ? 1 : -1;
+		state.store(current, std::memory_order_release);
+	}
+	return current > 0;
 }
 
 } // namespace
@@ -44,13 +56,27 @@ bool EnsureNumpyCApi() {
 nb::object NumpyEmpty(idx_t count, const string &dtype) {
 	// Process-lifetime cache of parsed np.dtype objects, keyed by dtype string. The parse is
 	// otherwise repeated per call; a LIST/ARRAY column allocates one array per row. Leaked on
-	// purpose (numpy is never unloaded; no Python destructor runs after finalization). Only ever
-	// touched on the single-threaded, GIL-held result path.
+	// purpose (numpy is never unloaded; no Python destructor runs after finalization). Result
+	// conversions on several threads share it without the GIL, so the map is locked; the parse
+	// runs Python and happens outside the lock, the first entry stored wins.
 	static auto &dtype_cache = *new std::unordered_map<string, PyObject *>();
-	PyObject *&descr = dtype_cache[dtype];
+	static nb::ft_mutex dtype_cache_lock;
+	PyObject *descr = nullptr;
+	{
+		nb::ft_lock_guard guard(dtype_cache_lock);
+		auto entry = dtype_cache.find(dtype);
+		if (entry != dtype_cache.end()) {
+			descr = entry->second;
+		}
+	}
 	if (!descr) {
-		nb::object d = nb::module_::import_("numpy").attr("dtype")(dtype);
-		descr = d.release().ptr();
+		nb::object parsed = nb::module_::import_("numpy").attr("dtype")(dtype);
+		nb::ft_lock_guard guard(dtype_cache_lock);
+		auto &stored = dtype_cache[dtype];
+		if (!stored) {
+			stored = parsed.release().ptr();
+		}
+		descr = stored;
 	}
 
 	if (!EnsureNumpyCApi()) {

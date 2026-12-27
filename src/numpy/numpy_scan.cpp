@@ -1234,8 +1234,7 @@ static void ScanNumpyStringRows(PandasColumnBindData &bind_data, PyObject **src_
 					continue;
 				}
 				if (!nb::isinstance<nb::str>(val)) {
-					bind_data.object_str_val.Push(std::move(nb::str(val)));
-					val = reinterpret_cast<PyObject *>(bind_data.object_str_val.LastAddedObject().ptr());
+					val = bind_data.object_str_val.Push(nb::str(val));
 				}
 			}
 			nb::handle val_handle(val);

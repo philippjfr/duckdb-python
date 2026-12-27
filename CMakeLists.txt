@@ -68,12 +68,22 @@ find_package(nanobind CONFIG REQUIRED)
 # define as the module; mixing the two libraries would compile the two sides
 # against different Python headers. The condition is the one nanobind applies in
 # linked mode: CPython 3.12 or later, not free-threaded.
+#
+# A free-threaded interpreter gets nanobind's free-threaded library instead, the
+# one nanobind_add_module(FREE_THREADED) links. It puts NB_FREE_THREADED on its
+# consumers as a public define, so the object libraries see it as the module
+# does, and it declares the module safe to import without the GIL.
+set(DUCKDB_PY_FREE_THREADED)
 if(TARGET Python::SABIModule
    AND Python_INTERPRETER_ID STREQUAL "Python"
    AND NOT Python_VERSION VERSION_LESS 3.12
    AND NOT NB_ABI MATCHES "[0-9]t")
   set(DUCKDB_PY_STABLE_ABI STABLE_ABI)
   set(DUCKDB_PY_NANOBIND nanobind-static-abi3)
+elseif(NB_ABI MATCHES "[0-9]t")
+  set(DUCKDB_PY_STABLE_ABI)
+  set(DUCKDB_PY_FREE_THREADED FREE_THREADED)
+  set(DUCKDB_PY_NANOBIND nanobind-static-ft)
 else()
   set(DUCKDB_PY_STABLE_ABI)
   set(DUCKDB_PY_NANOBIND nanobind-static)
@@ -196,6 +206,23 @@ if(DUCKDB_PY_ASAN)
   target_link_options(_duckdb_dependencies INTERFACE -fsanitize=address)
 endif()
 
+# Optional ThreadSanitizer instrumentation of the binding objects and nanobind,
+# for free-threaded Pythons. Load it into an interpreter built
+# --with-thread-sanitizer, or TSAN reports CPython's own synchronisation as
+# races. Instrument the engine too (-DENABLE_THREAD_SANITIZER=ON): its task
+# queue hands work to its threads through atomics TSAN only sees in instrumented
+# code, so with the engine left out, data a bind writes and a worker reads is
+# reported. OFF by default; enable with -DDUCKDB_PY_TSAN=ON.
+option(DUCKDB_PY_TSAN
+       "Instrument the Python binding objects with ThreadSanitizer" OFF)
+if(DUCKDB_PY_TSAN)
+  target_compile_options(_duckdb_dependencies
+                         INTERFACE -fsanitize=thread -fno-omit-frame-pointer -g)
+  target_link_options(_duckdb_dependencies INTERFACE -fsanitize=thread)
+  target_compile_options(${DUCKDB_PY_NANOBIND}
+                         PRIVATE -fsanitize=thread -fno-omit-frame-pointer -g)
+endif()
+
 # ────────────────────────────────────────────
 # Descend into the real DuckDB‑Python sources
 # ────────────────────────────────────────────
@@ -205,6 +232,7 @@ nanobind_add_module(
   _duckdb
   NB_STATIC
   ${DUCKDB_PY_STABLE_ABI}
+  ${DUCKDB_PY_FREE_THREADED}
   $<TARGET_OBJECTS:python_src>
   $<TARGET_OBJECTS:python_arrow>
   $<TARGET_OBJECTS:python_engine>

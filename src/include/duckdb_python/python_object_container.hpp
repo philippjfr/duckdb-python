@@ -20,6 +20,9 @@ class PythonObjectContainer {
 public:
 	PythonObjectContainer() {
 	}
+	//! Moved only with the bind data that holds it, before any scan pushes, so the lock is not carried over
+	PythonObjectContainer(PythonObjectContainer &&other) noexcept : py_obj(std::move(other.py_obj)) {
+	}
 
 	~PythonObjectContainer() {
 		if (nb::detail::cleanup_guard guard {}) {
@@ -31,21 +34,18 @@ public:
 		}
 	}
 
-	void Push(nb::object &&obj) {
+	//! Keeps obj alive as long as the container and returns it. The threads of one scan push at once, which without
+	//! the GIL needs the lock, and each gets back its own object rather than whichever was pushed last.
+	PyObject *Push(nb::object &&obj) {
 		nb::gil_scoped_acquire gil;
-		PushInternal(std::move(obj));
-	}
-
-	const nb::object &LastAddedObject() {
-		D_ASSERT(!py_obj.empty());
-		return py_obj.back();
+		auto ptr = obj.ptr();
+		nb::ft_lock_guard guard(lock);
+		py_obj.emplace_back(std::move(obj));
+		return ptr;
 	}
 
 private:
-	void PushInternal(nb::object &&obj) {
-		py_obj.emplace_back(obj);
-	}
-
+	nb::ft_mutex lock;
 	vector<nb::object> py_obj;
 };
 } // namespace duckdb
