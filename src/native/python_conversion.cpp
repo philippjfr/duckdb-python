@@ -84,11 +84,13 @@ static bool ModuleIsImported(PythonImportCacheItem &module, PyObject *name) {
 		PyErr_Clear();
 		return false;
 	}
-	auto entry = PyDict_GetItemWithError(PyImport_GetModuleDict(), name);
-	if (!entry && PyErr_Occurred()) {
-		PyErr_Clear();
+	nb::object entry;
+	try {
+		entry = PyUtil::DictGet(PyImport_GetModuleDict(), name);
+	} catch (nb::python_error &) {
+		return false;
 	}
-	return entry && entry != Py_None;
+	return entry && !entry.is_none();
 }
 
 //! The interned str of text, made on first use. Not a static initialised by the call, since a thread waiting on a

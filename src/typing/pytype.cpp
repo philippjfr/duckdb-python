@@ -237,13 +237,10 @@ static bool FromNumpyType(const nb::object &type, LogicalType &result) {
 	// is kept as its id, which describes every type a numpy scalar maps to; a kept DuckDBPyType would be reported
 	// as leaked at exit.
 	auto known = nb::borrow<nb::dict>(DuckDBPyConnection::NumpyScalarTypes());
-	auto cached = PyDict_GetItemWithError(known.ptr(), type.ptr());
+	auto cached = PyUtil::DictGet(known, type);
 	if (cached) {
-		result = LogicalType(static_cast<LogicalTypeId>(nb::cast<uint8_t>(nb::handle(cached))));
+		result = LogicalType(static_cast<LogicalTypeId>(nb::cast<uint8_t>(cached)));
 		return true;
-	}
-	if (PyErr_Occurred()) {
-		throw nb::python_error();
 	}
 	bool is_numpy_own = false;
 	if (!ReadNumpyScalarType(type, import_cache, result, is_numpy_own)) {
